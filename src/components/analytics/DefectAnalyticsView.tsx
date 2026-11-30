@@ -28,6 +28,7 @@ import { MASTER_DEFECT_23_CATEGORIES } from '../../data/defectMasterData';
 import {
   computeMasterCategoryStats,
   filterAndSortMasterCategoryStats,
+  computeDefectPercentage,
 } from '../../utils/defectCategoryAnalytics';
 import { formatPctText } from '../../utils/dashboardAnalytics';
 import { ExpandablePanel } from '../common/ExpandablePanel';
@@ -35,12 +36,7 @@ import { ExpandablePanel } from '../common/ExpandablePanel';
 export const DefectAnalyticsView: React.FC = () => {
   const { filteredReports, setFilters, setActiveTab, addNotification, setPendingCapaDefect } = useApp();
 
-  const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({
-    Se: true,
-    Ne: true,
-    Cle: true,
-    Fa: true,
-  });
+  const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({});
   const [searchTerm, setSearchTerm] = useState('');
 
   const toggleCategory = (code: string) => {
@@ -203,8 +199,12 @@ export const DefectAnalyticsView: React.FC = () => {
                 <tr>
                   <th className="p-2.5 w-16 text-center whitespace-nowrap">Code</th>
                   <th className="p-2.5">Category &amp; Individual Defect Details</th>
-                  <th className="p-2.5 text-center w-28">Inspections</th>
-                  <th className="p-2.5 text-center w-28">Qty Affected</th>
+                  <th className="p-2.5 text-center w-24">Inspections</th>
+                  <th className="p-2.5 text-center w-40 whitespace-nowrap">
+                    <span className="text-rose-700 dark:text-rose-400">Qty Affected</span>
+                    <span className="mx-1.5 text-slate-400">/</span>
+                    <span className="text-sky-700 dark:text-sky-400">%</span>
+                  </th>
                   <th className="p-2.5 text-center w-36">Link to Dashboard</th>
                 </tr>
               </thead>
@@ -254,17 +254,25 @@ export const DefectAnalyticsView: React.FC = () => {
                         </td>
                         <td
                           onClick={() => toggleCategory(cat.code)}
-                          className="p-2.5 text-center cursor-pointer"
+                          className="p-2.5 text-center cursor-pointer whitespace-nowrap"
                         >
-                          <span
-                            className={`font-black px-2 py-0.5 rounded text-xs ${
-                              cat.totalQuantityAffected > 0
-                                ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
-                                : 'text-slate-400'
-                            }`}
-                          >
-                            {cat.totalQuantityAffected}
-                          </span>
+                          {cat.totalQuantityAffected > 0 ? (
+                            <div className="inline-flex items-center justify-center gap-2 whitespace-nowrap">
+                              <span className="inline-flex items-center font-black px-2 py-0.5 rounded text-xs bg-rose-100 text-rose-800 border border-rose-200 dark:bg-rose-950 dark:text-rose-300 dark:border-rose-800">
+                                {cat.totalQuantityAffected}
+                              </span>
+                              <span className="text-slate-400 dark:text-slate-500 font-bold text-xs">/</span>
+                              <span className="inline-flex items-center font-black px-2 py-0.5 rounded text-xs bg-sky-100 text-sky-800 border border-sky-200 dark:bg-sky-950 dark:text-sky-300 dark:border-sky-800">
+                                {formatPctText(computeDefectPercentage(cat.totalQuantityAffected, totalInspectedQty))}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center justify-center gap-2 whitespace-nowrap text-xs font-bold text-slate-400">
+                              <span>0</span>
+                              <span>/</span>
+                              <span>0%</span>
+                            </div>
+                          )}
                         </td>
                         <td className="p-2.5 text-center whitespace-nowrap">
                           <button
@@ -311,10 +319,24 @@ export const DefectAnalyticsView: React.FC = () => {
                             <td className="p-2 text-center text-slate-600 dark:text-slate-400">
                               {sub.inspectionsWithDefects}
                             </td>
-                            <td className="p-2 text-center font-bold text-slate-800 dark:text-slate-200">
-                              <span className={sub.quantityAffected > 0 ? 'text-rose-600 dark:text-rose-400 font-black' : 'text-slate-400'}>
-                                {sub.quantityAffected}
-                              </span>
+                            <td className="p-2 text-center font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                              {sub.quantityAffected > 0 ? (
+                                <div className="inline-flex items-center justify-center gap-2 whitespace-nowrap">
+                                  <span className="text-rose-600 dark:text-rose-400 font-black">
+                                    {sub.quantityAffected}
+                                  </span>
+                                  <span className="text-slate-400 dark:text-slate-500 font-semibold">/</span>
+                                  <span className="inline-flex items-center font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/80 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800/70">
+                                    {formatPctText(computeDefectPercentage(sub.quantityAffected, totalInspectedQty))}
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center justify-center gap-2 whitespace-nowrap text-slate-400">
+                                  <span>0</span>
+                                  <span>/</span>
+                                  <span>0%</span>
+                                </div>
+                              )}
                             </td>
                             <td className="p-2 text-center whitespace-nowrap">
                               <div className="inline-flex items-center gap-1">
@@ -359,8 +381,16 @@ export const DefectAnalyticsView: React.FC = () => {
                             </span>
                           </td>
                           <td className="p-2 text-center text-amber-800 dark:text-amber-300">-</td>
-                          <td className="p-2 text-center font-black text-amber-800 dark:text-amber-300">
-                            {cat.unmappedQty}
+                          <td className="p-2 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center justify-center gap-2 whitespace-nowrap">
+                              <span className="font-black text-amber-800 dark:text-amber-300">
+                                {cat.unmappedQty}
+                              </span>
+                              <span className="text-slate-400 font-semibold">/</span>
+                              <span className="inline-flex items-center font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/80 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800/70">
+                                {formatPctText(computeDefectPercentage(cat.unmappedQty, totalInspectedQty))}
+                              </span>
+                            </div>
                           </td>
                           <td className="p-2 text-center whitespace-nowrap">
                             <button

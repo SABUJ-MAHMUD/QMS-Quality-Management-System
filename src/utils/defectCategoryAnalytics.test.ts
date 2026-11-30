@@ -107,3 +107,15 @@ test('computeMasterCategoryStats sorts individual defects highest-first inside E
   assert.equal(laSub[1].code, 'La-1');
   assert.equal(laSub[1].quantityAffected, 1);
 });
+
+test('computeDefectPercentage calculates (qty / inspectedQty) * 100 accurately for main & sub-defects', async () => {
+  const { computeDefectPercentage } = await import('./defectCategoryAnalytics');
+  const { formatPctText } = await import('./dashboardAnalytics');
+
+  // Exact scenario from user screenshots: totalInspected = 4966, Se = 86 (1.73%), Se-26 = 19 (0.38%)
+  assert.equal(formatPctText(computeDefectPercentage(86, 4966)), '1.73%');
+  assert.equal(formatPctText(computeDefectPercentage(19, 4966)), '0.38%');
+  assert.equal(formatPctText(computeDefectPercentage(0, 4966)), '0%');
+  assert.equal(formatPctText(computeDefectPercentage(10, 0)), '0%');
+});
+

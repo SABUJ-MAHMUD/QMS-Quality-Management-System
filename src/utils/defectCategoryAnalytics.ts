@@ -210,3 +210,15 @@ export function filterAndSortMasterCategoryStats(
     return b.totalInspectionsWithDefects - a.totalInspectionsWithDefects;
   });
 }
+
+/**
+ * Computes defect rate percentage relative to total inspected pieces:
+ * (defectQty / totalInspectedQty) * 100
+ */
+export function computeDefectPercentage(defectQty: number, totalInspectedQty: number): number {
+  if (!Number.isFinite(defectQty) || !Number.isFinite(totalInspectedQty) || defectQty <= 0 || totalInspectedQty <= 0) {
+    return 0;
+  }
+  return (defectQty / totalInspectedQty) * 100;
+}
+
