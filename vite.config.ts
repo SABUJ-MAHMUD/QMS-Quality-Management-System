@@ -240,7 +240,7 @@ export default defineConfig(() => {
             '**/assets/pdf.worker*',
             '**/tesseract-worker*',
             '**/vendor-pdfjs*',
-            '**/vendor-xlsx*',
+            '**/vendor-excel*',
             '**/vendor-pptx*',
             '**/UploadView*',
             '**/ReportsView*',
@@ -292,7 +292,7 @@ export default defineConfig(() => {
             (d) =>
               !d.includes('vendor-pdfjs') &&
               !d.includes('vendor-pptx') &&
-              !d.includes('vendor-xlsx')
+              !d.includes('vendor-excel')
           ),
       },
       rollupOptions: {
@@ -310,8 +310,8 @@ export default defineConfig(() => {
             if (id.includes('node_modules/lucide-react')) {
               return 'vendor-icons';
             }
-            if (id.includes('node_modules/xlsx')) {
-              return 'vendor-xlsx';
+            if (id.includes('node_modules/write-excel-file') || id.includes('node_modules/fflate')) {
+              return 'vendor-excel';
             }
             if (id.includes('node_modules/pptxgenjs')) {
               return 'vendor-pptx';

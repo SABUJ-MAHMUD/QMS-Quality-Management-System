@@ -54,8 +54,8 @@ const LiveClock: React.FC = React.memo(() => {
     <div className="h-7 flex items-center gap-1.5 px-2 rounded-lg bg-slate-900 text-white border border-slate-700 shadow-2xs font-mono shrink-0">
       <Clock className="w-3.5 h-3.5 text-emerald-400 animate-pulse shrink-0" />
       <span className="text-[10.5px] font-black text-emerald-400 tracking-wide whitespace-nowrap">{timeStr}</span>
-      <span className="text-slate-500 font-sans hidden @[1460px]:inline">|</span>
-      <span className="text-[10.5px] font-semibold text-slate-300 font-sans hidden @[1460px]:inline whitespace-nowrap">{todayStr}</span>
+      <span className="text-slate-500 font-sans hidden @[1600px]:inline">|</span>
+      <span className="text-[10.5px] font-semibold text-slate-300 font-sans hidden @[1600px]:inline whitespace-nowrap">{todayStr}</span>
     </div>
   );
 });
@@ -244,7 +244,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
         {/* Global Controls & Filters in Header — stays on a single compact line from @[1020px] upward */}
         <div className="order-3 @[1020px]:order-2 w-full @[1020px]:w-auto @[1020px]:flex-1 min-w-0 flex flex-wrap @[1020px]:flex-nowrap items-center gap-1 @[1020px]:justify-center pt-1.5 @[1020px]:pt-0 border-t border-slate-100 dark:border-slate-800 @[1020px]:border-t-0">
           {/* Global Search */}
-          <div className="relative flex-1 min-w-[82px] max-w-[240px] @[1020px]:max-w-[148px] @[1320px]:max-w-[172px]">
+          <div className="relative flex-1 min-w-[82px] max-w-[240px] @[1020px]:w-[126px] @[1280px]:w-[148px] @[1540px]:w-[176px]">
             <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500 pointer-events-none" />
             <input
               type="text"
@@ -450,12 +450,12 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
             {theme === 'dark' ? (
               <>
                 <Sun className="w-3.5 h-3.5 text-amber-400" />
-                <span className="hidden @[1380px]:inline text-amber-300">Day Mode</span>
+                <span className="hidden @[1520px]:inline text-amber-300">Day Mode</span>
               </>
             ) : (
               <>
                 <Moon className="w-3.5 h-3.5 text-sky-600" />
-                <span className="hidden @[1380px]:inline text-slate-700">Night Mode</span>
+                <span className="hidden @[1520px]:inline text-slate-700">Night Mode</span>
               </>
             )}
           </button>

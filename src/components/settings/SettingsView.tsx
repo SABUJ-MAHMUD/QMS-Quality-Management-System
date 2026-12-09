@@ -42,6 +42,7 @@ export const SettingsView: React.FC = () => {
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isBroadcastingUpdate, setIsBroadcastingUpdate] = useState(false);
   const [updateCheckStatus, setUpdateCheckStatus] = useState<string>('');
+  const [showWipeConfirm, setShowWipeConfirm] = useState(false);
 
   const { addNotification } = useApp();
 
@@ -306,13 +307,9 @@ export const SettingsView: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={async () => {
-                if (window.confirm('Are you sure you want to completely wipe all inspection records and uploaded test data from the application? Everything will be reset to zero.')) {
-                  await clearAllData();
-                }
-              }}
+              onClick={() => setShowWipeConfirm(true)}
               disabled={!canManageSettings}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
               Wipe Database (Reset to 0)
@@ -388,6 +385,40 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
       </div>
+      {showWipeConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Database Wipe"
+        >
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-rose-200 space-y-4">
+            <h4 className="text-sm font-black text-rose-700">Confirm Full Database Wipe</h4>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Are you sure you want to completely wipe all inspection records and uploaded test data from the application? Everything will be reset to zero.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowWipeConfirm(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  setShowWipeConfirm(false);
+                  await clearAllData();
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Confirm Wipe
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

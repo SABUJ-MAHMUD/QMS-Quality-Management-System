@@ -453,6 +453,34 @@ export function buildAvailableWeeks(
 }
 
 /**
+ * Formats the dynamic brand/buyer label displayed after:
+ * - "WEEKLY OQL TREND (LAST WEEK OQL)"
+ * - "Month wise OQL Performance (...)"
+ *
+ * Rules:
+ * - All Buyers -> "BS- ALL BRAND"
+ * - Single Buyer -> Buyer name (e.g., "NAME IT", "ONLY", "ONLY&SONS", "BESTSELLER")
+ * - ONLY + ONLY&SONS together -> "OBH"
+ * - Other multi-buyer selections -> joined with " + "
+ */
+export function formatBuyerTrendTag(buyerFilter: string | string[] | undefined): string {
+  const selected = normalizeMultiSelect(buyerFilter);
+  if (selected.length === 0) {
+    return 'BS- ALL BRAND';
+  }
+  if (selected.length === 1) {
+    return selected[0].trim();
+  }
+  const compactSet = new Set(
+    selected.map((b) => b.toUpperCase().replace(/\s+/g, ''))
+  );
+  if (compactSet.size === 2 && compactSet.has('ONLY') && compactSet.has('ONLY&SONS')) {
+    return 'OBH';
+  }
+  return selected.map((b) => b.trim()).join(' + ');
+}
+
+/**
  * Computes report counts and distinct inspected style counts per sewing floor.
  */
 export function computeFloorStats(reports: InspectionReport[]): {

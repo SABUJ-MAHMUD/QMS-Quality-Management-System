@@ -1,6 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { RegisteredUser, UserRole } from '../../types';
+import { RegisteredUser } from '../../types';
+import {
+  createDefaultUnclaimedUsers,
+  hashPassword,
+  migrateLegacyRegisteredUsers,
+  MIN_PASSWORD_LENGTH,
+  normalizeEmail,
+  resolveSelfRegisteredRole,
+  SUPER_ADMIN_EMAIL,
+  validatePasswordStrength,
+  verifyPasswordHash,
+} from '../../utils/authSecurity';
 import {
   User,
   Lock,
@@ -8,238 +19,209 @@ import {
   EyeOff,
   ArrowRight,
   ShieldCheck,
-  CheckCircle2,
   TrendingDown,
   Layers,
-  Sparkles,
   Sun,
   Moon,
   KeyRound,
-  Mail,
-  RotateCcw,
-  Check,
   AlertCircle,
   UserPlus,
   LogIn,
+  Check,
 } from 'lucide-react';
 
 const STORAGE_USERS_KEY = 'NFL_QMS_REGISTERED_USERS';
-const SAVED_CREDENTIALS_KEY = 'NFL_OQL_SAVED_CREDENTIALS_V1';
+const LEGACY_SAVED_CREDENTIALS_KEY = 'NFL_OQL_SAVED_CREDENTIALS_V1';
+const SAVED_USER_ID_KEY = 'NFL_OQL_SAVED_USER_ID_V2';
 
-interface SavedCredentials {
-  email: string;
-  password: string;
-}
-
-function loadSavedCredentials(): SavedCredentials | null {
+function loadRememberedEmail(): string {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(SAVED_CREDENTIALS_KEY);
-    if (!raw) return null;
-    const decoded = JSON.parse(decodeURIComponent(atob(raw)));
-    if (decoded && typeof decoded.email === 'string' && typeof decoded.password === 'string') {
-      return { email: decoded.email, password: decoded.password };
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    // Purge any legacy obfuscated plaintext password entry immediately
+    if (window.localStorage.getItem(LEGACY_SAVED_CREDENTIALS_KEY)) {
+      try {
+        const raw = window.localStorage.getItem(LEGACY_SAVED_CREDENTIALS_KEY);
+        if (raw) {
+          const decoded = JSON.parse(decodeURIComponent(atob(raw)));
+          if (decoded && typeof decoded.email === 'string' && decoded.email.trim()) {
+            window.localStorage.setItem(SAVED_USER_ID_KEY, decoded.email.trim());
+          }
+        }
+      } catch {
+        // ignore malformed legacy value
+      }
+      window.localStorage.removeItem(LEGACY_SAVED_CREDENTIALS_KEY);
     }
+    return window.localStorage.getItem(SAVED_USER_ID_KEY) || '';
   } catch {
-    // ignore malformed storage
+    return '';
   }
-  return null;
 }
 
-function persistSavedCredentials(email: string, password: string): void {
+function persistRememberedEmail(email: string): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    const encoded = btoa(encodeURIComponent(JSON.stringify({ email: email.trim(), password })));
-    window.localStorage.setItem(SAVED_CREDENTIALS_KEY, encoded);
+    window.localStorage.removeItem(LEGACY_SAVED_CREDENTIALS_KEY);
+    const trimmed = email.trim();
+    if (trimmed) {
+      window.localStorage.setItem(SAVED_USER_ID_KEY, trimmed);
+    }
   } catch {
     // ignore storage errors
   }
 }
 
-function clearSavedCredentials(): void {
+function clearRememberedEmail(): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.removeItem(SAVED_CREDENTIALS_KEY);
+    window.localStorage.removeItem(LEGACY_SAVED_CREDENTIALS_KEY);
+    window.localStorage.removeItem(SAVED_USER_ID_KEY);
   } catch {
     // ignore
   }
 }
 
-// Default pre-seeded accounts including the requested Super Admin
-const DEFAULT_PRE_SEEDED_USERS: RegisteredUser[] = [
-  {
-    id: 'usr-admin-super',
-    name: 'Quality Lead Admin',
-    email: 'quality.engineer.bd@gmail.com',
-    role: 'Admin',
-    password: 'admin',
-    isVerified: true,
-    createdAt: '2026-11-12',
-  },
-  {
-    id: 'usr-demo-manager',
-    name: 'Salah Uddin (QMS Manager)',
-    email: 'salah.uddin@nflbd.com',
-    role: 'QMS Manager',
-    password: 'password123',
-    isVerified: true,
-    createdAt: '2026-11-12',
-  },
-];
+function loadInitialUsersSync(): RegisteredUser[] {
+  const defaults = createDefaultUnclaimedUsers();
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return defaults;
+    const saved = window.localStorage.getItem(STORAGE_USERS_KEY);
+    if (!saved) {
+      window.localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(defaults));
+      return defaults;
+    }
+    const parsed = JSON.parse(saved);
+    if (!Array.isArray(parsed)) return defaults;
+    const hasAdmin = parsed.some(
+      (u: RegisteredUser) => normalizeEmail(u?.email) === SUPER_ADMIN_EMAIL
+    );
+    return hasAdmin ? parsed : [defaults[0], ...parsed];
+  } catch {
+    return defaults;
+  }
+}
 
 export const LoginPortalView: React.FC = () => {
   const { login, theme, toggleTheme } = useApp();
 
-  // Load any user-saved credentials (never defaults to hardcoded admin if not saved by user)
-  const initialSavedCreds = loadSavedCredentials();
+  const initialEmail = loadRememberedEmail();
 
-  // Mode: 'login' (Sign In) or 'register' (Create Account)
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  // Mode: 'login' (Sign In), 'register' (Create Viewer Account), or 'claim' (First-Time Password Setup)
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'claim'>('login');
 
-  // Login Mode: 'password' (email + password) or 'otp' (email + verification code)
-  const [loginMethod, setLoginMethod] = useState<'password' | 'otp'>('password');
-
-  // Register Flow: 'form' -> 'otp'
-  const [regStep, setRegStep] = useState<'form' | 'otp'>('form');
-
-  // Login Form States (shows saved credentials if user chose to save them; otherwise empty)
-  const [loginEmail, setLoginEmail] = useState(() => initialSavedCreds?.email || '');
-  const [loginPassword, setLoginPassword] = useState(() => initialSavedCreds?.password || '');
-  const [rememberCredentials, setRememberCredentials] = useState<boolean>(() => Boolean(initialSavedCreds));
-  const [hasSavedCredentials, setHasSavedCredentials] = useState<boolean>(() => Boolean(initialSavedCreds));
+  // Login Form States (never stores plaintext password in localStorage)
+  const [loginEmail, setLoginEmail] = useState(() => initialEmail);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [rememberUserId, setRememberUserId] = useState<boolean>(() => Boolean(initialEmail));
+  const [hasSavedUserId, setHasSavedUserId] = useState<boolean>(() => Boolean(initialEmail));
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
 
-  // Register Form States
+  // First-Time Account Claim (for pre-seeded accounts without an initial password)
+  const [claimTargetUser, setClaimTargetUser] = useState<RegisteredUser | null>(null);
+  const [claimPassword, setClaimPassword] = useState('');
+  const [claimConfirmPassword, setClaimConfirmPassword] = useState('');
+  const [showClaimPassword, setShowClaimPassword] = useState(false);
+  const [claimError, setClaimError] = useState('');
+  const [isClaiming, setIsClaiming] = useState(false);
+
+  // Register Form States (strictly least-privilege Viewer role)
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
-  const [regRole, setRegRole] = useState<UserRole>('QMS Manager');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regError, setRegError] = useState('');
+  const [isRegistering, setIsRegistering] = useState(false);
 
-  // Verification Code / OTP States
-  const [sentOtp, setSentOtp] = useState<string>('');
-  const [enteredOtp, setEnteredOtp] = useState<string>('');
-  const [otpError, setOtpError] = useState<string>('');
-  const [otpTimer, setOtpTimer] = useState<number>(30);
-  const [isSendingOtp, setIsSendingOtp] = useState(false);
-  const [isVerifying, setIsVerifying] = useState(false);
-  const [showOtpBanner, setShowOtpBanner] = useState(false);
-  const [activeOtpTargetEmail, setActiveOtpTargetEmail] = useState('');
+  const [registeredUsers, setRegisteredUsers] = useState<RegisteredUser[]>(loadInitialUsersSync);
 
-  // Registered Users Registry in LocalStorage
-  const [registeredUsers, setRegisteredUsers] = useState<RegisteredUser[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_USERS_KEY);
-      if (saved) {
-        const parsed: RegisteredUser[] = JSON.parse(saved);
-        // Ensure quality.engineer.bd@gmail.com is always present as Admin
-        const hasAdmin = parsed.some(
-          (u) => u.email.toLowerCase() === 'quality.engineer.bd@gmail.com'
-        );
-        if (!hasAdmin) {
-          const combined = [DEFAULT_PRE_SEEDED_USERS[0], ...parsed];
-          localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(combined));
-          return combined;
-        }
-        return parsed;
-      }
-      localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(DEFAULT_PRE_SEEDED_USERS));
-      return DEFAULT_PRE_SEEDED_USERS;
-    } catch {
-      return DEFAULT_PRE_SEEDED_USERS;
-    }
-  });
-
-  // Countdown timer for OTP resend
+  // One-time transparent migration: hash any legacy plaintext password stored in localStorage
   useEffect(() => {
-    let interval: any = null;
-    if ((showOtpBanner || regStep === 'otp' || loginMethod === 'otp') && otpTimer > 0) {
-      interval = setInterval(() => {
-        setOtpTimer((prev) => prev - 1);
-      }, 1000);
+    let active = true;
+    migrateLegacyRegisteredUsers(registeredUsers).then(({ migrated, changed }) => {
+      if (!active) return;
+      if (changed) {
+        setRegisteredUsers(migrated);
+        try {
+          localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(migrated));
+        } catch {
+          // ignore storage limits
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
+    // Run on initial mount to upgrade any legacy plaintext records
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const persistUsers = (nextUsers: RegisteredUser[]) => {
+    setRegisteredUsers(nextUsers);
+    try {
+      localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(nextUsers));
+    } catch {
+      // ignore storage limits
     }
-    return () => clearInterval(interval);
-  }, [showOtpBanner, regStep, loginMethod, otpTimer]);
-
-  // Dispatch 6-digit Verification Code
-  const dispatchVerificationCode = (targetEmail: string, callback?: () => void) => {
-    setIsSendingOtp(true);
-    const newCode = Math.floor(100000 + Math.random() * 900000).toString();
-
-    setTimeout(() => {
-      setSentOtp(newCode);
-      setActiveOtpTargetEmail(targetEmail);
-      setOtpTimer(30);
-      setShowOtpBanner(true);
-      setEnteredOtp('');
-      setOtpError('');
-      setIsSendingOtp(false);
-      if (callback) callback();
-    }, 350);
   };
 
-  // 1. Submit Sign In Form (Password or OTP)
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  // 1. Submit Sign In Form
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
 
-    const trimmedEmail = loginEmail.trim().toLowerCase();
+    const trimmedEmail = normalizeEmail(loginEmail);
     if (!trimmedEmail) {
       setLoginError('Please enter your registered Gmail or work email.');
       return;
     }
 
-    // Special Auto-Handling for Super Admin
-    if (trimmedEmail === 'quality.engineer.bd@gmail.com') {
-      const matchedAdmin = registeredUsers.find(
-        (u) => u.email.toLowerCase() === 'quality.engineer.bd@gmail.com'
-      );
-      if (rememberCredentials) {
-        persistSavedCredentials(loginEmail.trim(), loginPassword);
-        setHasSavedCredentials(true);
-      } else {
-        clearSavedCredentials();
-        setHasSavedCredentials(false);
+    setIsSubmittingLogin(true);
+    try {
+      // Ensure any legacy plaintext user records are converted before checking
+      const { migrated, changed } = await migrateLegacyRegisteredUsers(registeredUsers);
+      const activeUsers = changed ? migrated : registeredUsers;
+      if (changed) {
+        persistUsers(activeUsers);
       }
-      login('dashboard', {
-        email: 'quality.engineer.bd@gmail.com',
-        name: matchedAdmin?.name || 'Quality Lead Admin',
-        role: 'Admin',
-      });
-      return;
-    }
 
-    // Check if user is registered in the database
-    const foundUser = registeredUsers.find((u) => u.email.toLowerCase() === trimmedEmail);
+      const foundUser = activeUsers.find((u) => normalizeEmail(u.email) === trimmedEmail);
+      if (!foundUser) {
+        setLoginError(
+          'Invalid email or password. If you are a new user, please click "Register (New Account)".'
+        );
+        return;
+      }
 
-    if (!foundUser) {
-      setLoginError(
-        'Account not found. If this is your first time, please click "Register (New Account)" to create your account.'
-      );
-      return;
-    }
+      // First-time unclaimed account: prompt user to set their personal password instead of using hardcoded defaults
+      if (foundUser.requiresPasswordSetup || !foundUser.passwordHash) {
+        setClaimTargetUser(foundUser);
+        setClaimPassword(loginPassword.length >= MIN_PASSWORD_LENGTH ? loginPassword : '');
+        setClaimConfirmPassword('');
+        setClaimError('');
+        setAuthMode('claim');
+        return;
+      }
 
-    // Option A: Sign In with Password
-    if (loginMethod === 'password') {
-      if (!loginPassword.trim()) {
+      if (!loginPassword) {
         setLoginError('Please enter your password.');
         return;
       }
 
-      if (foundUser.password && foundUser.password !== loginPassword.trim()) {
-        setLoginError('Incorrect password. Please try again or use verification code login.');
+      const isValid = await verifyPasswordHash(loginPassword, foundUser.passwordHash);
+      if (!isValid) {
+        setLoginError('Invalid email or password. Please verify your credentials and try again.');
         return;
       }
 
-      if (rememberCredentials) {
-        persistSavedCredentials(foundUser.email, loginPassword.trim());
-        setHasSavedCredentials(true);
+      if (rememberUserId) {
+        persistRememberedEmail(foundUser.email);
+        setHasSavedUserId(true);
       } else {
-        clearSavedCredentials();
-        setHasSavedCredentials(false);
+        clearRememberedEmail();
+        setHasSavedUserId(false);
       }
 
       login('dashboard', {
@@ -247,123 +229,120 @@ export const LoginPortalView: React.FC = () => {
         name: foundUser.name,
         role: foundUser.role,
       });
-    } else {
-      // Option B: Sign In with Verification Code
-      dispatchVerificationCode(foundUser.email, () => {
-        // Ready for OTP entry
-      });
+    } finally {
+      setIsSubmittingLogin(false);
     }
   };
 
-  // 2. Verify OTP for Sign In
-  const handleVerifyLoginOtp = (e: React.FormEvent) => {
+  // 2. Complete First-Time Password Setup for an unclaimed account
+  const handleClaimSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!enteredOtp.trim()) {
-      setOtpError('Please enter the 6-digit verification code.');
+    setClaimError('');
+
+    if (!claimTargetUser) {
+      setAuthMode('login');
       return;
     }
 
-    if (enteredOtp.trim() !== sentOtp) {
-      setOtpError('Invalid verification code. Please check the code provided above.');
+    const pwdStrengthErr = validatePasswordStrength(claimPassword);
+    if (pwdStrengthErr) {
+      setClaimError(pwdStrengthErr);
       return;
     }
 
-    setIsVerifying(true);
-    setTimeout(() => {
-      const trimmedEmail = loginEmail.trim().toLowerCase();
-      const foundUser = registeredUsers.find((u) => u.email.toLowerCase() === trimmedEmail);
+    if (claimPassword !== claimConfirmPassword) {
+      setClaimError('Passwords do not match. Please verify both password entries.');
+      return;
+    }
 
-      const effectiveRole: UserRole =
-        trimmedEmail === 'quality.engineer.bd@gmail.com'
-          ? 'Admin'
-          : foundUser?.role || 'QMS Manager';
+    setIsClaiming(true);
+    try {
+      const passwordHash = await hashPassword(claimPassword);
+      const updatedUser: RegisteredUser = {
+        ...claimTargetUser,
+        passwordHash,
+        requiresPasswordSetup: false,
+        password: undefined,
+        isVerified: true,
+      };
+      delete updatedUser.password;
+
+      const updatedUsers = registeredUsers.map((u) =>
+        normalizeEmail(u.email) === normalizeEmail(claimTargetUser.email) ? updatedUser : u
+      );
+      persistUsers(updatedUsers);
+
+      if (rememberUserId) {
+        persistRememberedEmail(updatedUser.email);
+        setHasSavedUserId(true);
+      }
 
       login('dashboard', {
-        email: trimmedEmail,
-        name: foundUser?.name || 'QMS Lead',
-        role: effectiveRole,
+        email: updatedUser.email,
+        name: updatedUser.name,
+        role: updatedUser.role,
       });
-      setIsVerifying(false);
-    }, 300);
+    } finally {
+      setIsClaiming(false);
+    }
   };
 
-  // 3. Initiate Registration (Sends Verification Code)
-  const handleRegisterInitiate = (e: React.FormEvent) => {
+  // 3. Register New Account (Least-Privilege Viewer Role, No Account Overwrite)
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegError('');
 
-    const trimmedEmail = regEmail.trim().toLowerCase();
+    const trimmedEmail = normalizeEmail(regEmail);
     const trimmedName = regName.trim();
-    const trimmedPassword = regPassword.trim();
 
     if (!trimmedName) {
       setRegError('Please enter your full name or inspector title.');
       return;
     }
 
-    if (!trimmedEmail || !trimmedEmail.includes('@')) {
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
       setRegError('Please enter a valid Gmail or factory work email address.');
       return;
     }
 
-    if (trimmedPassword.length < 4) {
-      setRegError('Password must be at least 4 characters long.');
+    const pwdStrengthErr = validatePasswordStrength(regPassword);
+    if (pwdStrengthErr) {
+      setRegError(pwdStrengthErr);
       return;
     }
 
-    if (trimmedPassword !== regConfirmPassword.trim()) {
+    if (regPassword !== regConfirmPassword) {
       setRegError('Passwords do not match. Please verify both password entries.');
       return;
     }
 
-    // Check if email already registered
-    const exists = registeredUsers.some((u) => u.email.toLowerCase() === trimmedEmail);
-    if (exists && trimmedEmail !== 'quality.engineer.bd@gmail.com') {
+    const exists = registeredUsers.some((u) => normalizeEmail(u.email) === trimmedEmail);
+    if (exists) {
       setRegError('An account with this email is already registered. Please sign in instead.');
       return;
     }
 
-    // Send 6-digit Verification Code
-    dispatchVerificationCode(trimmedEmail, () => {
-      setRegStep('otp');
-    });
-  };
-
-  // 4. Verify OTP and Complete Permanent Registration
-  const handleVerifyRegisterOtp = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!enteredOtp.trim()) {
-      setOtpError('Please enter the 6-digit verification code.');
-      return;
-    }
-
-    if (enteredOtp.trim() !== sentOtp) {
-      setOtpError('Invalid verification code. Please re-check the 6-digit code.');
-      return;
-    }
-
-    setIsVerifying(true);
-    setTimeout(() => {
-      const trimmedEmail = regEmail.trim().toLowerCase();
-      const isSuperAdmin = trimmedEmail === 'quality.engineer.bd@gmail.com';
-      const effectiveRole: UserRole = isSuperAdmin ? 'Admin' : regRole;
+    setIsRegistering(true);
+    try {
+      const passwordHash = await hashPassword(regPassword);
+      const assignedRole = resolveSelfRegisteredRole();
 
       const newUser: RegisteredUser = {
         id: `usr-${Date.now()}`,
-        name: regName.trim(),
+        name: trimmedName,
         email: trimmedEmail,
-        role: effectiveRole,
-        password: regPassword.trim(),
+        role: assignedRole,
+        passwordHash,
+        requiresPasswordSetup: false,
         isVerified: true,
         createdAt: new Date().toISOString().split('T')[0],
       };
 
-      const updatedUsers = [...registeredUsers.filter((u) => u.email.toLowerCase() !== trimmedEmail), newUser];
-      setRegisteredUsers(updatedUsers);
-      try {
-        localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(updatedUsers));
-      } catch {
-        // ignore
+      persistUsers([...registeredUsers, newUser]);
+
+      if (rememberUserId) {
+        persistRememberedEmail(newUser.email);
+        setHasSavedUserId(true);
       }
 
       login('dashboard', {
@@ -371,8 +350,9 @@ export const LoginPortalView: React.FC = () => {
         name: newUser.name,
         role: newUser.role,
       });
-      setIsVerifying(false);
-    }, 400);
+    } finally {
+      setIsRegistering(false);
+    }
   };
 
   return (
@@ -499,7 +479,7 @@ export const LoginPortalView: React.FC = () => {
           </div>
         </div>
 
-        {/* Right Floating Authentication Card: Register & Login Suite */}
+        {/* Right Floating Authentication Card */}
         <div className="w-full max-w-[450px] shrink-0">
           <div className="bg-white text-slate-800 rounded-3xl shadow-2xl p-6 sm:p-8 border border-slate-100 relative">
             {/* Header / Brand Identity */}
@@ -520,472 +500,316 @@ export const LoginPortalView: React.FC = () => {
               </p>
             </div>
 
-            {/* OTP Banner Display when code is dispatched */}
-            {showOtpBanner && (
-              <div className="mt-4 p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 space-y-1 text-left">
-                <div className="flex items-center gap-1.5 font-bold text-sky-800">
-                  <Mail className="w-3.5 h-3.5 text-sky-600" />
-                  <span>Verification Code Sent to {activeOtpTargetEmail}</span>
-                </div>
-                <div className="flex items-center justify-between pt-1">
-                  <p className="text-[11px] text-sky-700 leading-tight">
-                    6-digit verification code:
-                    <strong className="font-mono text-sm tracking-widest text-sky-900 bg-white px-2 py-0.5 rounded border border-sky-300 ml-1.5 font-black">
-                      {sentOtp}
-                    </strong>
-                  </p>
+            {/* VIEW A: SIGN IN (PASSWORD VERIFIED) */}
+            {authMode === 'login' && (
+              <div className="mt-5 space-y-3.5 text-left">
+                <form onSubmit={handleLoginSubmit} method="post" action="#" className="space-y-3.5">
+                  <div>
+                    <label htmlFor="login-email-input" className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      EMAIL OR USER ID *
+                    </label>
+                    <div className="relative flex items-center">
+                      <User className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                      <input
+                        id="login-email-input"
+                        name="username"
+                        type="text"
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        required
+                        autoComplete="username"
+                        placeholder="e.g. quality.engineer.bd@gmail.com"
+                        className="w-full pl-10 pr-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition-all placeholder:text-slate-400"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="login-password-input" className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      PASSWORD *
+                    </label>
+                    <div className="relative flex items-center">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                      <input
+                        id="login-password-input"
+                        name="password"
+                        type={showLoginPassword ? 'text' : 'password'}
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        required
+                        autoComplete="current-password"
+                        placeholder="Enter your password"
+                        className="w-full pl-10 pr-10 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition-all placeholder:text-slate-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPassword(!showLoginPassword)}
+                        className="absolute right-3 text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                        aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <label className="inline-flex items-center gap-2 text-slate-700 font-semibold cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberUserId}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setRememberUserId(checked);
+                          if (!checked) {
+                            clearRememberedEmail();
+                            setHasSavedUserId(false);
+                          }
+                        }}
+                        className="w-3.5 h-3.5 rounded border-slate-300 accent-emerald-600 cursor-pointer"
+                      />
+                      <span>Remember User ID</span>
+                    </label>
+
+                    {hasSavedUserId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearRememberedEmail();
+                          setHasSavedUserId(false);
+                          setRememberUserId(false);
+                          setLoginEmail('');
+                          setLoginPassword('');
+                        }}
+                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        Clear Saved ID
+                      </button>
+                    )}
+                  </div>
+
+                  {loginError && (
+                    <p className="text-[11px] text-rose-600 font-semibold flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{loginError}</span>
+                    </p>
+                  )}
+
                   <button
-                    type="button"
-                    onClick={() => setEnteredOtp(sentOtp)}
-                    className="text-[10px] font-bold text-sky-700 hover:underline bg-sky-100/80 px-2 py-0.5 rounded cursor-pointer"
+                    type="submit"
+                    disabled={isSubmittingLogin}
+                    className="w-full py-2.5 rounded-xl bg-[#059669] hover:bg-[#047857] active:bg-[#065f46] text-white font-bold text-xs shadow-md shadow-emerald-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer mt-1 disabled:opacity-75"
                   >
-                    Auto-Fill
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>{isSubmittingLogin ? 'Verifying...' : 'Sign In to Workspace'}</span>
+                    <ArrowRight className="w-4 h-4" />
                   </button>
-                </div>
+                </form>
               </div>
             )}
 
-            {/* ======================================================== */}
-            {/* VIEW A: SIGN IN (LOGIN) FLOW — PRIMARY FIELDS AT TOP     */}
-            {/* ======================================================== */}
-            {authMode === 'login' && (
+            {/* VIEW B: FIRST-TIME ACCOUNT PASSWORD SETUP */}
+            {authMode === 'claim' && claimTargetUser && (
               <div className="mt-5 space-y-3.5 text-left">
-                {loginMethod === 'password' ? (
-                  /* Form: Password Login */
-                  <form onSubmit={handleLoginSubmit} method="post" action="#" className="space-y-3.5">
-                    <div>
-                      <label htmlFor="login-email-input" className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        EMAIL OR USER ID *
-                      </label>
-                      <div className="relative flex items-center">
-                        <User className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
-                        <input
-                          id="login-email-input"
-                          name="username"
-                          type="text"
-                          value={loginEmail}
-                          onChange={(e) => setLoginEmail(e.target.value)}
-                          required
-                          autoComplete="username"
-                          placeholder="e.g. admin@gmail.com"
-                          className="w-full pl-10 pr-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition-all placeholder:text-slate-400"
-                        />
-                      </div>
-                    </div>
+                <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 space-y-1">
+                  <div className="flex items-center gap-1.5 font-bold text-sky-800">
+                    <KeyRound className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                    <span>One-Time Password Setup</span>
+                  </div>
+                  <p className="text-[11px] text-sky-700 leading-snug">
+                    Set a secure password (minimum {MIN_PASSWORD_LENGTH} characters) for{' '}
+                    <strong className="font-bold">{claimTargetUser.email}</strong> ({claimTargetUser.role}).
+                  </p>
+                </div>
 
+                <form onSubmit={handleClaimSubmit} className="space-y-3">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      NEW PASSWORD *
+                    </label>
+                    <div className="relative flex items-center">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                      <input
+                        type={showClaimPassword ? 'text' : 'password'}
+                        value={claimPassword}
+                        onChange={(e) => setClaimPassword(e.target.value)}
+                        required
+                        minLength={MIN_PASSWORD_LENGTH}
+                        autoComplete="new-password"
+                        placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                        className="w-full pl-10 pr-10 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowClaimPassword(!showClaimPassword)}
+                        className="absolute right-3 text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                        aria-label={showClaimPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showClaimPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      CONFIRM PASSWORD *
+                    </label>
+                    <input
+                      type={showClaimPassword ? 'text' : 'password'}
+                      value={claimConfirmPassword}
+                      onChange={(e) => setClaimConfirmPassword(e.target.value)}
+                      required
+                      minLength={MIN_PASSWORD_LENGTH}
+                      autoComplete="new-password"
+                      placeholder="Repeat password"
+                      className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+                    />
+                  </div>
+
+                  {claimError && (
+                    <p className="text-[11px] text-rose-600 font-semibold flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{claimError}</span>
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isClaiming}
+                    className="w-full py-2.5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-xs shadow-md shadow-emerald-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-75"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{isClaiming ? 'Securing Account...' : 'Set Password & Sign In'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('login');
+                      setClaimTargetUser(null);
+                      setClaimError('');
+                    }}
+                    className="w-full text-center text-[11px] font-bold text-slate-600 hover:underline cursor-pointer"
+                  >
+                    &larr; Back to Sign In
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* VIEW C: REGISTER NEW VIEWER ACCOUNT (LEAST PRIVILEGE) */}
+            {authMode === 'register' && (
+              <div className="mt-5 space-y-3 text-left">
+                <form onSubmit={handleRegisterSubmit} className="space-y-2.5">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
+                      FULL NAME *
+                    </label>
+                    <input
+                      type="text"
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      required
+                      placeholder="e.g. Quality Reviewer"
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
+                      GMAIL / WORK EMAIL *
+                    </label>
+                    <input
+                      type="email"
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      required
+                      placeholder="e.g. reviewer@gmail.com"
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label htmlFor="login-password-input" className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
                         PASSWORD *
                       </label>
                       <div className="relative flex items-center">
-                        <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
-                        <input
-                          id="login-password-input"
-                          name="password"
-                          type={showLoginPassword ? 'text' : 'password'}
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          required
-                          autoComplete="current-password"
-                          placeholder="Enter your password"
-                          className="w-full pl-10 pr-10 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition-all placeholder:text-slate-400"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowLoginPassword(!showLoginPassword)}
-                          className="absolute right-3 text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
-                          aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                        >
-                          {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <label className="inline-flex items-center gap-2 text-slate-700 font-semibold cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={rememberCredentials}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            setRememberCredentials(checked);
-                            if (!checked) {
-                              clearSavedCredentials();
-                              setHasSavedCredentials(false);
-                            }
-                          }}
-                          className="w-3.5 h-3.5 rounded border-slate-300 accent-emerald-600 cursor-pointer"
-                        />
-                        <span>Save User ID &amp; Password</span>
-                      </label>
-
-                      {hasSavedCredentials && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            clearSavedCredentials();
-                            setHasSavedCredentials(false);
-                            setRememberCredentials(false);
-                            setLoginEmail('');
-                            setLoginPassword('');
-                          }}
-                          className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
-                        >
-                          Clear Saved
-                        </button>
-                      )}
-                    </div>
-
-                    {loginError && (
-                      <p className="text-[11px] text-rose-600 font-semibold flex items-center gap-1">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                        {loginError}
-                      </p>
-                    )}
-
-                    <button
-                      type="submit"
-                      className="w-full py-2.5 rounded-xl bg-[#059669] hover:bg-[#047857] active:bg-[#065f46] text-white font-bold text-xs shadow-md shadow-emerald-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer mt-1"
-                    >
-                      <LogIn className="w-3.5 h-3.5" />
-                      <span>Sign In to Workspace</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </form>
-                ) : (
-                  /* Form: OTP Verification Code Login */
-                  <form onSubmit={handleVerifyLoginOtp} className="space-y-3">
-                    <div>
-                      <label htmlFor="otp-email-input" className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        EMAIL OR USER ID *
-                      </label>
-                      <div className="flex gap-2">
-                        <input
-                          id="otp-email-input"
-                          type="text"
-                          value={loginEmail}
-                          onChange={(e) => setLoginEmail(e.target.value)}
-                          required
-                          placeholder="e.g. admin@gmail.com"
-                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 placeholder:text-slate-400"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (loginEmail.trim()) dispatchVerificationCode(loginEmail.trim());
-                          }}
-                          disabled={isSendingOtp || !loginEmail.trim()}
-                          className="shrink-0 px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
-                        >
-                          Send Code
-                        </button>
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="text-[10px] font-bold text-slate-700 uppercase tracking-wider">
-                          ENTER 6-DIGIT CODE *
-                        </label>
-                        {sentOtp && (
-                          <button
-                            type="button"
-                            onClick={() => setEnteredOtp(sentOtp)}
-                            className="text-[10px] font-bold text-emerald-700 hover:underline cursor-pointer"
-                          >
-                            Auto-fill
-                          </button>
-                        )}
-                      </div>
-                      <input
-                        type="text"
-                        maxLength={6}
-                        value={enteredOtp}
-                        onChange={(e) => {
-                          setEnteredOtp(e.target.value.replace(/\D/g, ''));
-                          setOtpError('');
-                        }}
-                        autoFocus
-                        placeholder="••••••"
-                        className="w-full text-center text-xl font-mono font-black tracking-[0.5em] py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 placeholder:text-slate-300"
-                      />
-                      {otpError && (
-                        <p className="text-[11px] text-rose-600 font-semibold mt-1 flex items-center gap-1">
-                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                          {otpError}
-                        </p>
-                      )}
-                    </div>
-
-                    {showOtpBanner && (
-                      <div className="flex items-center justify-between text-xs text-slate-500">
-                        <button
-                          type="button"
-                          onClick={() => dispatchVerificationCode(loginEmail)}
-                          disabled={otpTimer > 0}
-                          className={`text-[11px] font-bold ${
-                            otpTimer > 0 ? 'text-slate-400' : 'text-emerald-700 hover:underline cursor-pointer'
-                          }`}
-                        >
-                          {otpTimer > 0 ? `Resend in ${otpTimer}s` : 'Resend Code'}
-                        </button>
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={isVerifying}
-                      className="w-full py-2.5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-xs shadow-md shadow-emerald-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-75"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>{isVerifying ? 'Verifying Code...' : 'Sign In to Workspace'}</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </form>
-                )}
-              </div>
-            )}
-
-            {/* ======================================================== */}
-            {/* VIEW B: REGISTER (NEW ACCOUNT CREATION)                  */}
-            {/* ======================================================== */}
-            {authMode === 'register' && (
-              <div className="mt-5 space-y-3 text-left">
-                {regStep === 'form' ? (
-                  <form onSubmit={handleRegisterInitiate} className="space-y-2.5">
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
-                        FULL NAME *
-                      </label>
-                      <input
-                        type="text"
-                        value={regName}
-                        onChange={(e) => setRegName(e.target.value)}
-                        required
-                        placeholder="e.g. Salah Uddin / Quality Inspector"
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
-                        GMAIL / WORK EMAIL *
-                      </label>
-                      <input
-                        type="email"
-                        value={regEmail}
-                        onChange={(e) => setRegEmail(e.target.value)}
-                        required
-                        placeholder="e.g. inspector@gmail.com"
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
-                          PASSWORD *
-                        </label>
-                        <div className="relative flex items-center">
-                          <input
-                            type={showRegPassword ? 'text' : 'password'}
-                            value={regPassword}
-                            onChange={(e) => setRegPassword(e.target.value)}
-                            required
-                            placeholder="Password"
-                            className="w-full pl-2.5 pr-8 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowRegPassword(!showRegPassword)}
-                            className="absolute right-2 text-slate-400 p-1 cursor-pointer"
-                          >
-                            {showRegPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
-                          CONFIRM *
-                        </label>
                         <input
                           type={showRegPassword ? 'text' : 'password'}
-                          value={regConfirmPassword}
-                          onChange={(e) => setRegConfirmPassword(e.target.value)}
+                          value={regPassword}
+                          onChange={(e) => setRegPassword(e.target.value)}
                           required
-                          placeholder="Repeat password"
-                          className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
+                          minLength={MIN_PASSWORD_LENGTH}
+                          autoComplete="new-password"
+                          placeholder={`Min ${MIN_PASSWORD_LENGTH} chars`}
+                          className="w-full pl-2.5 pr-8 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
                         />
+                        <button
+                          type="button"
+                          onClick={() => setShowRegPassword(!showRegPassword)}
+                          className="absolute right-2 text-slate-400 p-1 cursor-pointer"
+                          aria-label={showRegPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showRegPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
                       </div>
                     </div>
 
                     <div>
                       <label className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider mb-0.5">
-                        ROLE ASSIGNMENT
+                        CONFIRM *
                       </label>
-                      <select
-                        value={regRole}
-                        onChange={(e) => setRegRole(e.target.value as UserRole)}
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none cursor-pointer"
-                      >
-                        <option value="Admin">Quality Admin (Full System Control)</option>
-                        <option value="QMS Manager">QMS Manager (Audit &amp; CAPA Approval)</option>
-                        <option value="QMS Executive">QMS Executive (Inspector / Data Entry)</option>
-                        <option value="Viewer">Viewer / Reviewer (Read-only Reports)</option>
-                      </select>
-                    </div>
-
-                    {regError && (
-                      <p className="text-[11px] text-rose-600 font-semibold flex items-center gap-1">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                        {regError}
-                      </p>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={isSendingOtp}
-                      className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 active:bg-sky-800 text-white font-bold text-xs shadow-md shadow-sky-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-75"
-                    >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      <span>{isSendingOtp ? 'Generating Code...' : 'Send Verification Code (OTP)'}</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </form>
-                ) : (
-                  /* Step 2: Verification Code Confirmation */
-                  <form onSubmit={handleVerifyRegisterOtp} className="space-y-3">
-                    <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-                      <div className="font-bold text-slate-800">{regName}</div>
-                      <div className="text-[11px] text-slate-500">{regEmail} &bull; {regRole}</div>
-                    </div>
-
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="text-[10px] font-bold text-slate-700 uppercase tracking-wider">
-                          ENTER 6-DIGIT VERIFICATION CODE *
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => setEnteredOtp(sentOtp)}
-                          className="text-[10px] font-bold text-emerald-700 hover:underline cursor-pointer"
-                        >
-                          Auto-fill
-                        </button>
-                      </div>
                       <input
-                        type="text"
-                        maxLength={6}
-                        value={enteredOtp}
-                        onChange={(e) => {
-                          setEnteredOtp(e.target.value.replace(/\D/g, ''));
-                          setOtpError('');
-                        }}
-                        autoFocus
-                        placeholder="••••••"
-                        className="w-full text-center text-xl font-mono font-black tracking-[0.5em] py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20"
+                        type={showRegPassword ? 'text' : 'password'}
+                        value={regConfirmPassword}
+                        onChange={(e) => setRegConfirmPassword(e.target.value)}
+                        required
+                        minLength={MIN_PASSWORD_LENGTH}
+                        autoComplete="new-password"
+                        placeholder="Repeat password"
+                        className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600"
                       />
-                      {otpError && (
-                        <p className="text-[11px] text-rose-600 font-semibold mt-1 flex items-center gap-1">
-                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                          {otpError}
-                        </p>
-                      )}
                     </div>
+                  </div>
 
-                    <div className="flex items-center justify-between text-xs text-slate-500">
-                      <button
-                        type="button"
-                        onClick={() => dispatchVerificationCode(regEmail)}
-                        disabled={otpTimer > 0}
-                        className={`text-[11px] font-bold ${
-                          otpTimer > 0 ? 'text-slate-400' : 'text-sky-700 hover:underline cursor-pointer'
-                        }`}
-                      >
-                        {otpTimer > 0 ? `Resend in ${otpTimer}s` : 'Resend Code'}
-                      </button>
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-700">Assigned Role:</span>
+                    <span className="font-bold text-sky-700">Viewer (Read-Only Reports)</span>
+                  </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setRegStep('form')}
-                        className="text-[11px] font-bold text-slate-600 hover:underline cursor-pointer"
-                      >
-                        &larr; Back to Details
-                      </button>
-                    </div>
+                  {regError && (
+                    <p className="text-[11px] text-rose-600 font-semibold flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{regError}</span>
+                    </p>
+                  )}
 
-                    <button
-                      type="submit"
-                      disabled={isVerifying}
-                      className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-75"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>{isVerifying ? 'Verifying...' : 'Verify Code & Create Account'}</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </form>
-                )}
+                  <button
+                    type="submit"
+                    disabled={isRegistering}
+                    className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 active:bg-sky-800 text-white font-bold text-xs shadow-md shadow-sky-700/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-75"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{isRegistering ? 'Creating Account...' : 'Create Account & Sign In'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
               </div>
             )}
 
-            {/* ======================================================== */}
-            {/* BOTTOM CONTROLS: Sign-in Method & Sign In/Register Tabs  */}
-            {/* ======================================================== */}
+            {/* BOTTOM SWITCHER: Sign In vs Register */}
             <div className="mt-5 pt-3.5 border-t border-slate-100 space-y-3">
-              {authMode === 'login' && (
-                <div className="flex items-center justify-between text-[11px] px-1">
-                  <span className="font-bold text-slate-600">Sign-in method:</span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginMethod('password');
-                        setShowOtpBanner(false);
-                        setLoginError('');
-                        setOtpError('');
-                      }}
-                      className={`font-semibold cursor-pointer ${
-                        loginMethod === 'password'
-                          ? 'text-emerald-700 font-black underline'
-                          : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      Password
-                    </button>
-                    <span className="text-slate-300">|</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginMethod('otp');
-                        setLoginError('');
-                        setOtpError('');
-                        if (loginEmail.trim()) dispatchVerificationCode(loginEmail.trim());
-                      }}
-                      className={`font-semibold cursor-pointer ${
-                        loginMethod === 'otp'
-                          ? 'text-emerald-700 font-black underline'
-                          : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      Verification Code (OTP)
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Bottom Switcher: Sign In vs Register (New Account) */}
               <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl text-xs font-bold">
                 <button
                   type="button"
                   onClick={() => {
                     setAuthMode('login');
                     setLoginError('');
-                    setOtpError('');
-                    setShowOtpBanner(false);
+                    setClaimError('');
                   }}
                   className={`py-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    authMode === 'login'
+                    authMode !== 'register'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
@@ -998,10 +822,7 @@ export const LoginPortalView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setAuthMode('register');
-                    setRegStep('form');
                     setRegError('');
-                    setOtpError('');
-                    setShowOtpBanner(false);
                   }}
                   className={`py-2 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                     authMode === 'register'
@@ -1017,7 +838,7 @@ export const LoginPortalView: React.FC = () => {
               {/* Session Footer */}
               <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500 font-medium pt-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                <span>Auto-Locks on Close &bull; Saved Login Supported</span>
+                <span>Encrypted Password Verification &bull; Auto-Locks on Close</span>
               </div>
             </div>
           </div>

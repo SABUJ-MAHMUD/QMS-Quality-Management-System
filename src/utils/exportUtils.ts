@@ -1,106 +1,223 @@
 import { InspectionReport, CAPARecord } from '../types';
 import { getReportOql, getReportOqlDefects } from './oqlCalculator';
+import {
+  escapeHtml,
+  sanitizeExportFilename,
+  sanitizeReportHtml,
+  sanitizeSpreadsheetCell,
+} from './exportSecurity';
+
+type ExcelCellValue = string | number;
+
+function strCell(val: unknown): { value: string; type: StringConstructor } {
+  return {
+    value: String(sanitizeSpreadsheetCell(val)),
+    type: String,
+  };
+}
+
+function numCell(val: unknown): { value: number; type: NumberConstructor } {
+  const num = Number(val);
+  return {
+    value: Number.isFinite(num) ? num : 0,
+    type: Number,
+  };
+}
+
+function headerRow(labels: string[]) {
+  return labels.map((label) => ({
+    value: label,
+    type: String,
+    fontWeight: 'bold' as const,
+  }));
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  link.rel = 'noopener noreferrer';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => {
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+  }, 1500);
+}
 
 export async function exportReportsToExcel(
   reports: InspectionReport[],
   filename: string = 'Garment_Quality_Analytics_Reports.xlsx'
 ) {
-  const XLSX = await import('xlsx');
+  const { default: writeXlsxFile } = await import('write-excel-file/universal-single-thread');
 
-  // 1. Overview sheet
-  const overviewData = reports.map((r, index) => ({
-    'Sl. No': index + 1,
-    'Report Number': r.reportNumber,
-    'Inspection Date': r.inspectionDate,
-    'Buyer': r.buyer,
-    'Factory': r.factory,
-    'Order Number': r.orderNumber,
-    'Style Number': r.styleNumber,
-    'Product Description': r.productDescription,
-    'Order Qty': r.orderQuantity,
-    'Inspected Qty': r.inspectedQuantity,
-    'Critical Defects': r.criticalDefectQuantity,
-    'Major Defects': r.majorDefectQuantity,
-    'Minor Defects': r.minorDefectQuantity,
-    'Total Defects': r.totalDefectQuantity,
-    'OQL (%)': `${getReportOql(r).toFixed(2)}%`,
-    'Result': r.inspectionResult,
-    'Inspection Level': r.inspectionLevel,
-    'Data Status': r.isDemo ? 'DEMO DATA' : 'Actual Report',
-  }));
+  const overviewHeaders = headerRow([
+    'Sl. No',
+    'Report Number',
+    'Inspection Date',
+    'Buyer',
+    'Factory',
+    'Order Number',
+    'Style Number',
+    'Product Description',
+    'Order Qty',
+    'Inspected Qty',
+    'Critical Defects',
+    'Major Defects',
+    'Minor Defects',
+    'Total Defects',
+    'OQL (%)',
+    'Result',
+    'Inspection Level',
+    'Data Status',
+  ]);
 
-  // 2. Defects breakdown sheet
-  const defectsData: any[] = [];
+  const overviewRows = reports.map((r, index) => [
+    numCell(index + 1),
+    strCell(r.reportNumber),
+    strCell(r.inspectionDate),
+    strCell(r.buyer),
+    strCell(r.factory),
+    strCell(r.orderNumber),
+    strCell(r.styleNumber),
+    strCell(r.productDescription),
+    numCell(r.orderQuantity),
+    numCell(r.inspectedQuantity),
+    numCell(r.criticalDefectQuantity),
+    numCell(r.majorDefectQuantity),
+    numCell(r.minorDefectQuantity),
+    numCell(r.totalDefectQuantity),
+    strCell(`${getReportOql(r).toFixed(2)}%`),
+    strCell(r.inspectionResult),
+    strCell(r.inspectionLevel),
+    strCell(r.isDemo ? 'DEMO DATA' : 'Actual Report'),
+  ]);
+
+  const defectsHeaders = headerRow([
+    'Report Number',
+    'Order Number',
+    'Style Number',
+    'Defect Sl',
+    'Original Defect Description',
+    'Standard Defect Name',
+    'Defect Group ID',
+    'Severity',
+    'Defect Quantity',
+    'Remarks',
+  ]);
+
+  const defectsRows: (
+    | { value: string; type: StringConstructor }
+    | { value: number; type: NumberConstructor }
+  )[][] = [];
+
   reports.forEach((r) => {
     (r.defects || []).forEach((d, idx) => {
-      defectsData.push({
-        'Report Number': r.reportNumber,
-        'Order Number': r.orderNumber,
-        'Style Number': r.styleNumber,
-        'Defect Sl': idx + 1,
-        'Original Defect Description': d.originalDefectName,
-        'Standard Defect Name': d.standardDefectName,
-        'Defect Group ID': d.defectGroupId,
-        'Severity': d.severity,
-        'Defect Quantity': d.defectQuantity,
-        'Remarks': d.remarks || '',
-      });
+      defectsRows.push([
+        strCell(r.reportNumber),
+        strCell(r.orderNumber),
+        strCell(r.styleNumber),
+        numCell(idx + 1),
+        strCell(d.originalDefectName),
+        strCell(d.standardDefectName),
+        strCell(d.defectGroupId),
+        strCell(d.severity),
+        numCell(d.defectQuantity),
+        strCell(d.remarks || ''),
+      ]);
     });
   });
 
-  const wb = XLSX.utils.book_new();
-  const wsOverview = XLSX.utils.json_to_sheet(overviewData);
-  const wsDefects = XLSX.utils.json_to_sheet(defectsData);
+  const safeName = sanitizeExportFilename(filename, 'Garment_Quality_Analytics_Reports.xlsx');
+  const blob = await writeXlsxFile([
+    {
+      data: [overviewHeaders, ...overviewRows],
+      sheet: 'OQL Inspection Reports',
+    },
+    {
+      data: [defectsHeaders, ...defectsRows],
+      sheet: 'Defects Breakdown',
+    },
+  ]).toBlob();
 
-  XLSX.utils.book_append_sheet(wb, wsOverview, 'OQL Inspection Reports');
-  XLSX.utils.book_append_sheet(wb, wsDefects, 'Defects Breakdown');
-
-  XLSX.writeFile(wb, filename);
+  triggerBlobDownload(blob, safeName);
 }
 
 export async function exportCapaToExcel(
   capas: CAPARecord[],
   filename: string = 'CAPA_Management_Log.xlsx'
 ) {
-  const XLSX = await import('xlsx');
+  const { default: writeXlsxFile } = await import('write-excel-file/universal-single-thread');
 
-  const capaData = capas.map((c) => ({
-    'CAPA ID': c.capaId,
-    'Report No': c.reportNumber,
-    'Buyer': c.buyer,
-    'Order No': c.orderNumber,
-    'Style No': c.styleNumber,
-    'Defect Name': c.defectName,
-    'Defect Group': c.defectGroup,
-    'Severity': c.defectSeverity,
-    'Defect Qty': c.defectQuantity,
-    'Status': c.capaStatus,
-    'Effectiveness': c.effectivenessStatus,
-    'Responsible Person': c.responsiblePerson,
-    'Department': c.responsibleDepartment,
-    'Target Date': c.targetCompletionDate,
-    'Root Cause': c.rootCause,
-    'Correction': c.correction,
-    'Corrective Action': c.correctiveAction,
-    'Preventive Action': c.preventiveAction,
-    'Monitoring Method': c.monitoringMethod,
-  }));
+  const headers = headerRow([
+    'CAPA ID',
+    'Report No',
+    'Buyer',
+    'Order No',
+    'Style No',
+    'Defect Name',
+    'Defect Group',
+    'Severity',
+    'Defect Qty',
+    'Status',
+    'Effectiveness',
+    'Responsible Person',
+    'Department',
+    'Target Date',
+    'Root Cause',
+    'Correction',
+    'Corrective Action',
+    'Preventive Action',
+    'Monitoring Method',
+  ]);
 
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.json_to_sheet(capaData);
-  XLSX.utils.book_append_sheet(wb, ws, 'CAPA Log');
-  XLSX.writeFile(wb, filename);
+  const rows = capas.map((c) => [
+    strCell(c.capaId),
+    strCell(c.reportNumber),
+    strCell(c.buyer),
+    strCell(c.orderNumber),
+    strCell(c.styleNumber),
+    strCell(c.defectName),
+    strCell(c.defectGroup),
+    strCell(c.defectSeverity),
+    numCell(c.defectQuantity),
+    strCell(c.capaStatus),
+    strCell(c.effectivenessStatus),
+    strCell(c.responsiblePerson),
+    strCell(c.responsibleDepartment),
+    strCell(c.targetCompletionDate),
+    strCell(c.rootCause),
+    strCell(c.correction),
+    strCell(c.correctiveAction),
+    strCell(c.preventiveAction),
+    strCell(c.monitoringMethod),
+  ]);
+
+  const safeName = sanitizeExportFilename(filename, 'CAPA_Management_Log.xlsx');
+  const blob = await writeXlsxFile([headers, ...rows], {
+    sheet: 'CAPA Log',
+  }).toBlob();
+
+  triggerBlobDownload(blob, safeName);
 }
 
 export function printQualityReport(title: string, contentHtml: string) {
-  const printWindow = window.open('', '_blank');
-  if (!printWindow) return;
+  if (typeof document === 'undefined') return;
+
+  const safeTitle = escapeHtml(title);
+  const safeContentHtml = sanitizeReportHtml(contentHtml);
+  const generatedStr = escapeHtml(new Date().toLocaleString());
+  const yearStr = escapeHtml(new Date().getFullYear());
 
   const html = `
     <!DOCTYPE html>
     <html>
       <head>
-        <title>${title} - OQL: Analysis, (Garments Quality)</title>
+        <meta charset="utf-8" />
+        <title>${safeTitle} - OQL: Analysis, (Garments Quality)</title>
         <style>
           body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #0f172a; margin: 24px; padding: 0; }
           .header { border-bottom: 2px solid #0284c7; padding-bottom: 12px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: flex-end; }
@@ -123,28 +240,50 @@ export function printQualityReport(title: string, contentHtml: string) {
             <div class="subtitle">Northern Fashions Ltd. &bull; OQL: Analysis</div>
           </div>
           <div class="meta">
-            <div><strong>Report:</strong> ${title}</div>
-            <div><strong>Generated:</strong> ${new Date().toLocaleString()}</div>
+            <div><strong>Report:</strong> ${safeTitle}</div>
+            <div><strong>Generated:</strong> ${generatedStr}</div>
           </div>
         </div>
         <div>
-          ${contentHtml}
+          ${safeContentHtml}
         </div>
         <div class="footer">
           <strong>OQL: Analysis, (Garments Quality)</strong><br/>
-          Confidential QMS Audit Documentation &copy; ${new Date().getFullYear()} Northern Fashions Ltd.
+          Confidential QMS Audit Documentation &copy; ${yearStr} Northern Fashions Ltd.
         </div>
-        <script>
-          window.onload = function() {
-            window.print();
-          };
-        </script>
       </body>
     </html>
   `;
 
-  printWindow.document.write(html);
-  printWindow.document.close();
+  // Print via a clean hidden iframe using srcdoc (avoids window.open, document.write, and inline scripts)
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.setAttribute('aria-hidden', 'true');
+
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    }, 1000);
+  };
+
+  iframe.onload = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {
+      // ignore print dialog blocks
+    } finally {
+      cleanup();
+    }
+  };
+
+  iframe.srcdoc = html;
+  document.body.appendChild(iframe);
 }
 
 /**
@@ -161,81 +300,80 @@ export async function exportDashboardToPptx(
   const pptx = new (PptxGen as any)();
 
   pptx.layout = 'LAYOUT_16x9';
-  pptx.title = 'Northern Fashions Ltd. - Quality Management Presentation';
+  pptx.author = 'Northern Fashions Ltd. - OQL: Analysis';
   pptx.company = 'Northern Fashions Ltd.';
+  pptx.subject = 'Quality Performance & OQL Compliance Review';
 
-  // Slide 1: Dark Title / Cover Slide
-  const slide1 = pptx.addSlide();
-  slide1.background = { color: '0A192F' };
-  slide1.addText('NORTHERN FASHIONS LTD.', {
-    x: 0.8,
-    y: 1.8,
-    w: 8.5,
-    fontSize: 28,
-    bold: true,
-    color: '38BDF8',
-  });
-  slide1.addText('BESTSELLER QMS - Observed Quality Level (OQL) & Defect Analytics', {
-    x: 0.8,
-    y: 2.6,
-    w: 8.5,
-    fontSize: 18,
-    color: 'FFFFFF',
-  });
-  slide1.addText(`Inspection Analysis & Management Action Plan • Month: ${activeMonth || 'Current Period'}`, {
-    x: 0.8,
-    y: 3.3,
-    w: 8.5,
-    fontSize: 13,
-    color: '94A3B8',
-  });
-  slide1.addText('Digital Quality Intelligence System | ISO Apparel OBH Standard', {
-    x: 0.8,
-    y: 6.2,
-    w: 8.5,
-    fontSize: 10,
-    color: '64748B',
-  });
-
-  // Calculate high-level metrics
   const totalReports = reports.length;
-  const totalOrderQty = reports.reduce((s, r) => s + (Number(r.orderQuantity) || 0), 0);
+  const totalOrder = reports.reduce((s, r) => s + (Number(r.orderQuantity) || 0), 0);
   const totalInspected = reports.reduce((s, r) => s + (Number(r.inspectedQuantity) || 0), 0);
   const totalDefects = reports.reduce((s, r) => s + (Number(r.totalDefectQuantity) || 0), 0);
-  const totalOqlDefects = reports.reduce((s, r) => s + getReportOqlDefects(r), 0);
-  const avgOql = totalInspected > 0 ? ((totalOqlDefects / totalInspected) * 100).toFixed(2) : '0.00';
-  const critDefects = reports.reduce((s, r) => s + (Number(r.criticalDefectQuantity) || 0), 0);
-  const majDefects = reports.reduce((s, r) => s + (Number(r.majorDefectQuantity) || 0), 0);
-  const minDefects = reports.reduce((s, r) => s + (Number(r.minorDefectQuantity) || 0), 0);
+  const criticalDefects = reports.reduce((s, r) => s + (Number(r.criticalDefectQuantity) || 0), 0);
+  const majorDefects = reports.reduce((s, r) => s + (Number(r.majorDefectQuantity) || 0), 0);
+  const minorDefects = reports.reduce((s, r) => s + (Number(r.minorDefectQuantity) || 0), 0);
+  const oqlDefects = reports.reduce((s, r) => s + getReportOqlDefects(r), 0);
+  const passed = reports.filter((r) => r.inspectionResult === 'PASSED').length;
+  const passRate = totalReports > 0 ? ((passed / totalReports) * 100).toFixed(1) : '0.0';
+  const overallOql = totalInspected > 0 ? ((oqlDefects / totalInspected) * 100).toFixed(2) : '0.00';
 
-  // Slide 2: Executive Summary & KPI Scorecard
+  // Slide 1: Cover Page
+  const slide1 = pptx.addSlide();
+  slide1.background = { color: '07182E' };
+  slide1.addText('NORTHERN FASHIONS LTD.', {
+    x: 0.8,
+    y: 1.5,
+    fontSize: 16,
+    bold: true,
+    color: '84CC16',
+  });
+  slide1.addText('OQL: Analysis, (Garments Quality)', {
+    x: 0.8,
+    y: 2.1,
+    fontSize: 36,
+    bold: true,
+    color: 'FFFFFF',
+  });
+  slide1.addText(`BESTSELLER Observed Quality Level (OQL) Performance Review &bull; ${activeMonth || 'All Months'}`, {
+    x: 0.8,
+    y: 3.1,
+    fontSize: 16,
+    color: 'CBD5E1',
+  });
+  slide1.addText(`Generated: ${new Date().toLocaleDateString()} | Target OQL Threshold: 4.50%`, {
+    x: 0.8,
+    y: 4.5,
+    fontSize: 12,
+    color: '94A3B8',
+  });
+
+  // Slide 2: Executive KPI Summary
   const slide2 = pptx.addSlide();
-  slide2.addText('Executive Quality Scorecard & Inspection Overview', {
+  slide2.addText('Executive Quality Metrics Overview', {
     x: 0.8,
     y: 0.6,
-    fontSize: 20,
+    fontSize: 22,
     bold: true,
     color: '0F172A',
   });
+
   const kpiRows = [
     [
-      { text: 'Inspection KPI Metric', options: { bold: true, fill: { color: 'F1F5F9' } } },
-      { text: 'Quantity / Value', options: { bold: true, fill: { color: 'F1F5F9' } } },
-      { text: 'Target / Benchmark', options: { bold: true, fill: { color: 'F1F5F9' } } },
-      { text: 'Audit Verdict', options: { bold: true, fill: { color: 'F1F5F9' } } },
+      { text: 'Key Performance Metric', options: { bold: true, fill: { color: '0F172A' }, color: 'FFFFFF' } },
+      { text: 'Value / Count', options: { bold: true, fill: { color: '0F172A' }, color: 'FFFFFF' } },
+      { text: 'Benchmark / Target', options: { bold: true, fill: { color: '0F172A' }, color: 'FFFFFF' } },
+      { text: 'Status', options: { bold: true, fill: { color: '0F172A' }, color: 'FFFFFF' } },
     ],
-    ['Inspection Reports Audited', `${totalReports} Reports`, 'All Scheduled Batches', 'Verified'],
-    ['Total Order Scope (Pcs)', `${totalOrderQty.toLocaleString()} Pcs`, 'Production POs', 'Audited'],
-    ['Inspected Sample Scope', `${totalInspected.toLocaleString()} Pcs`, 'AQL 2.5 Level II Sampling', 'Sampled'],
-    ['Total Defect Items', `${totalDefects} Defects`, '0 Critical Defects', critDefects === 0 ? 'Acceptable' : 'High Alert'],
-    ['Observed Quality Level (OQL)', `${avgOql}%`, 'Standard Target: < 4.50%', Number(avgOql) <= 4.5 ? 'PASSED' : 'ACTION REQUIRED'],
-    ['Critical Defects', `${critDefects}`, '0', critDefects === 0 ? 'Pass' : 'Failed'],
-    ['Major Defects', `${majDefects}`, '< 2.5% AQL Limit', 'Monitored'],
-    ['Minor Defects', `${minDefects}`, '< 4.0% AQL Limit', 'Monitored'],
+    ['Inspection Reports Logged', `${totalReports} reports`, 'Daily Audits', 'Active'],
+    ['Total Order Quantity', `${totalOrder.toLocaleString()} pcs`, '-', '-'],
+    ['Total Inspected Quantity', `${totalInspected.toLocaleString()} pcs`, 'AQL Level II', '-'],
+    ['Total Defects Found', `${totalDefects} pcs (Crit: ${criticalDefects}, Maj: ${majorDefects}, Min: ${minorDefects})`, '-', '-'],
+    ['Overall Observed Quality Level (OQL)', `${overallOql}%`, '<= 4.50%', Number(overallOql) <= 4.5 ? 'On Target' : 'Exceeds Target'],
+    ['Inspection Pass Rate', `${passRate}% (${passed}/${totalReports})`, '>= 90.0%', Number(passRate) >= 90 ? 'Achieved' : 'Needs Improvement'],
   ];
+
   slide2.addTable(kpiRows, {
     x: 0.8,
-    y: 1.3,
+    y: 1.4,
     w: 8.5,
     colW: [2.8, 2.0, 2.2, 1.5],
     fontSize: 11,
@@ -340,6 +478,9 @@ export async function exportDashboardToPptx(
     });
   }
 
-  const filename = `Northern_Fashions_QMS_Presentation_${(activeMonth || 'Report').replace(/[^a-zA-Z0-9_-]/g, '_')}.pptx`;
+  const filename = sanitizeExportFilename(
+    `Northern_Fashions_QMS_Presentation_${activeMonth || 'Report'}.pptx`,
+    'Northern_Fashions_QMS_Presentation.pptx'
+  );
   await pptx.writeFile({ fileName: filename });
 }

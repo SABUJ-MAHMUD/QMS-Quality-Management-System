@@ -14,6 +14,7 @@ import {
   formatQtyAndPct,
   weekOverlapsAnyMonth,
   formatSelectedPeriodLabel,
+  formatBuyerTrendTag,
 } from '../src/utils/dashboardAnalytics';
 import { getFiscalWeekInfo, filterReports, formatWeekDateRange, normalizeMultiSelect } from '../src/utils/oqlCalculator';
 import { getCanonicalDefectInfo } from '../src/data/defectMasterData';
@@ -657,5 +658,25 @@ describe('Dashboard Single Defect & Month-to-Month Analytics', () => {
     // formatSelectedPeriodLabel handles multi-month and multi-week safely
     assert.equal(formatSelectedPeriodLabel(['2026-10', '2026-11'], 'ALL'), '2026-10, 2026-11');
     assert.ok(formatSelectedPeriodLabel('2026-11', ['2026-W46', '2026-W47'], sepAndNovWeeks)?.includes('W46'));
+  });
+
+  it('formatBuyerTrendTag formats All Buyers as BS- ALL BRAND, single buyer names, and ONLY + ONLY&SONS as OBH', () => {
+    assert.equal(formatBuyerTrendTag('ALL'), 'BS- ALL BRAND');
+    assert.equal(formatBuyerTrendTag([]), 'BS- ALL BRAND');
+    assert.equal(formatBuyerTrendTag(['ALL']), 'BS- ALL BRAND');
+    assert.equal(formatBuyerTrendTag(undefined), 'BS- ALL BRAND');
+
+    assert.equal(formatBuyerTrendTag('NAME IT'), 'NAME IT');
+    assert.equal(formatBuyerTrendTag(['NAME IT']), 'NAME IT');
+    assert.equal(formatBuyerTrendTag(['ONLY']), 'ONLY');
+    assert.equal(formatBuyerTrendTag(['ONLY&SONS']), 'ONLY&SONS');
+    assert.equal(formatBuyerTrendTag(['BESTSELLER']), 'BESTSELLER');
+
+    assert.equal(formatBuyerTrendTag(['ONLY', 'ONLY&SONS']), 'OBH');
+    assert.equal(formatBuyerTrendTag(['ONLY&SONS', 'ONLY']), 'OBH');
+    assert.equal(formatBuyerTrendTag(['only', 'only & sons']), 'OBH');
+
+    assert.equal(formatBuyerTrendTag(['NAME IT', 'ONLY']), 'NAME IT + ONLY');
+    assert.equal(formatBuyerTrendTag(['NAME IT', 'ONLY', 'ONLY&SONS']), 'NAME IT + ONLY + ONLY&SONS');
   });
 });

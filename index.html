@@ -294,17 +294,46 @@
           if (window.__QMS_APP_MOUNTED__) return;
           var root = document.getElementById('root');
           if (!root) return;
-          var detail = reason ? String(reason).replace(/</g, '&lt;').slice(0, 220) : 'Application failed to initialize on this browser or network.';
-          root.innerHTML =
-            '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#07182e;color:#f8fafc;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;">' +
-              '<div style="max-width:460px;width:100%;background:#ffffff;color:#0f172a;border-radius:20px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,0.45);text-align:center;">' +
-                '<div style="font-size:12px;font-weight:800;letter-spacing:0.08em;color:#0284c7;text-transform:uppercase;">Northern Fashions Ltd. &bull; OQL</div>' +
-                '<h1 style="font-size:18px;font-weight:800;margin:10px 0 8px;color:#0f172a;">Unable to Load Workspace</h1>' +
-                '<p style="font-size:13px;color:#475569;line-height:1.5;margin:0 0 14px;">A cached version or network restriction prevented the app from starting cleanly. Click below to clear stale cache and reload.</p>' +
-                '<div style="font-size:11px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:8px 10px;margin-bottom:16px;word-break:break-word;">' + detail + '</div>' +
-                '<button onclick="window.__QMS_CLEAR_CACHE_AND_RELOAD__()" style="width:100%;padding:11px 16px;border:none;border-radius:12px;background:#059669;color:#ffffff;font-weight:700;font-size:13px;cursor:pointer;">Clear Cache &amp; Reload App</button>' +
-              '</div>' +
-            '</div>';
+          var detail = reason ? String(reason).slice(0, 220) : 'Application failed to initialize on this browser or network.';
+          while (root.firstChild) root.removeChild(root.firstChild);
+
+          var outer = document.createElement('div');
+          outer.setAttribute('style', 'min-height:100vh;display:flex;align-items:center;justify-content:center;background:#07182e;color:#f8fafc;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;');
+
+          var card = document.createElement('div');
+          card.setAttribute('style', 'max-width:460px;width:100%;background:#ffffff;color:#0f172a;border-radius:20px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,0.45);text-align:center;');
+
+          var brand = document.createElement('div');
+          brand.setAttribute('style', 'font-size:12px;font-weight:800;letter-spacing:0.08em;color:#0284c7;text-transform:uppercase;');
+          brand.textContent = 'Northern Fashions Ltd. • OQL';
+
+          var heading = document.createElement('h1');
+          heading.setAttribute('style', 'font-size:18px;font-weight:800;margin:10px 0 8px;color:#0f172a;');
+          heading.textContent = 'Unable to Load Workspace';
+
+          var desc = document.createElement('p');
+          desc.setAttribute('style', 'font-size:13px;color:#475569;line-height:1.5;margin:0 0 14px;');
+          desc.textContent = 'A cached version or network restriction prevented the app from starting cleanly. Click below to clear stale cache and reload.';
+
+          var detailBox = document.createElement('div');
+          detailBox.setAttribute('style', 'font-size:11px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:8px 10px;margin-bottom:16px;word-break:break-word;');
+          detailBox.textContent = detail;
+
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('style', 'width:100%;padding:11px 16px;border:none;border-radius:12px;background:#059669;color:#ffffff;font-weight:700;font-size:13px;cursor:pointer;');
+          btn.textContent = 'Clear Cache & Reload App';
+          btn.addEventListener('click', function () {
+            window.__QMS_CLEAR_CACHE_AND_RELOAD__();
+          });
+
+          card.appendChild(brand);
+          card.appendChild(heading);
+          card.appendChild(desc);
+          card.appendChild(detailBox);
+          card.appendChild(btn);
+          outer.appendChild(card);
+          root.appendChild(outer);
         }
 
         function handleEarlyFailure(msg) {

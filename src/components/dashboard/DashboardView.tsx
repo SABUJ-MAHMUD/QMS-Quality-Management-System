@@ -58,6 +58,7 @@ import {
   formatSelectedPeriodLabel,
   weekOverlapsAnyMonth,
   formatPctText,
+  formatBuyerTrendTag,
 } from '../../utils/dashboardAnalytics';
 import { ReportSource } from '../../types';
 
@@ -355,7 +356,12 @@ export const DashboardView: React.FC = () => {
   const latestWeekPoint =
     weeklyOqlTrendData.length > 0 ? weeklyOqlTrendData[weeklyOqlTrendData.length - 1] : null;
 
-  // Middle Right: Month wise OQL Performance (OBH Only)
+  const buyerTrendTag = useMemo(
+    () => formatBuyerTrendTag(filters.buyer),
+    [filters.buyer]
+  );
+
+  // Middle Right: Month wise OQL Performance (follows active buyer filter tag)
   // Dynamic calculation respecting active FY, Floor, Buyer & BSQC/AQC filters
   const monthlyPerformanceData = useMemo(() => {
     const monthMap = new Map<string, { inspected: number; oqlDefects: number; name: string }>();
@@ -1058,14 +1064,22 @@ export const DashboardView: React.FC = () => {
 
         {/* Center (4 cols): WEEKLY OQL TREND (BESTSELLER International Week starting Aug = W32) */}
         <ExpandablePanel
-          title="WEEKLY OQL TREND (LAST WEEK OQL)"
+          title={`WEEKLY OQL TREND (LAST WEEK OQL) ${buyerTrendTag}`}
           testId="weekly-oql-trend-card"
           className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg overflow-hidden shadow-xs flex flex-col"
         >
           {({ isExpanded, expandSize, expandControls }) => (
             <>
-              <div className="bg-sky-900 text-white font-black text-sm py-1.5 px-3 uppercase tracking-wider w-full flex items-center justify-between gap-2">
-                <span className="truncate">WEEKLY OQL TREND (LAST WEEK OQL)</span>
+              <div className="bg-sky-900 text-white font-black text-xs xl:text-[13px] py-1.5 px-3 uppercase tracking-wide w-full flex items-center justify-between gap-1.5">
+                <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                  <span>WEEKLY OQL TREND (LAST WEEK OQL)</span>
+                  <span
+                    data-testid="weekly-oql-buyer-tag"
+                    className="px-1.5 py-0.5 rounded bg-sky-700/90 border border-sky-400/60 text-[10px] font-black text-amber-300 whitespace-nowrap shrink-0"
+                  >
+                    {buyerTrendTag}
+                  </span>
+                </div>
                 {expandControls}
               </div>
               <div className="p-3 flex-1 flex flex-col">
@@ -1187,7 +1201,7 @@ export const DashboardView: React.FC = () => {
 
         {/* Right (4 cols): MONTH WISE OQL PERFORMANCE */}
         <ExpandablePanel
-          title="MONTH WISE OQL PERFORMANCE"
+          title={`MONTH WISE OQL PERFORMANCE (${buyerTrendTag})`}
           testId="monthly-oql-card"
           className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg overflow-hidden shadow-xs flex flex-col"
         >
@@ -1198,8 +1212,17 @@ export const DashboardView: React.FC = () => {
                 {expandControls}
               </div>
               <div className="p-3 flex-1 flex flex-col">
-                <h4 className="text-xs font-black text-slate-700 dark:text-slate-200 text-center mb-1">
-                  Month wise OQL Performance (OBH Only)
+                <h4
+                  data-testid="monthly-oql-buyer-heading"
+                  className="text-xs font-black text-slate-700 dark:text-slate-200 text-center mb-1 flex items-center justify-center flex-wrap gap-1.5"
+                >
+                  <span>Month wise OQL Performance</span>
+                  <span
+                    data-testid="monthly-oql-buyer-tag"
+                    className="px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 text-[10.5px] font-black"
+                  >
+                    ({buyerTrendTag})
+                  </span>
                 </h4>
                 <div
                   className={

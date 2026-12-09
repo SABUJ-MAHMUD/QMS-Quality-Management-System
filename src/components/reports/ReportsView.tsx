@@ -14,6 +14,7 @@ import {
 import { exportReportsToExcel, exportCapaToExcel, printQualityReport, exportDashboardToPptx } from '../../utils/exportUtils';
 import { computeParetoAnalysis, getReportOql } from '../../utils/oqlCalculator';
 import { formatSelectedPeriodLabel } from '../../utils/dashboardAnalytics';
+import { escapeHtml } from '../../utils/exportSecurity';
 
 export const ReportsView: React.FC = () => {
   const { filteredReports, capas, monitoringRecords, defectGroups, settings, kpiMetrics, filters } = useApp();
@@ -71,17 +72,18 @@ export const ReportsView: React.FC = () => {
     `;
 
     filteredReports.forEach((r) => {
+      const badgeClass = r.inspectionResult === 'PASSED' ? 'badge-passed' : 'badge-failed';
       tableHtml += `
         <tr>
-          <td>${r.inspectionDate}</td>
-          <td><strong>${r.reportNumber}</strong></td>
-          <td>${r.buyer}</td>
-          <td>${r.orderNumber}</td>
-          <td>${r.styleNumber}</td>
-          <td style="text-align: right;">${r.inspectedQuantity}</td>
-          <td style="text-align: right;">${r.totalDefectQuantity}</td>
+          <td>${escapeHtml(r.inspectionDate)}</td>
+          <td><strong>${escapeHtml(r.reportNumber)}</strong></td>
+          <td>${escapeHtml(r.buyer)}</td>
+          <td>${escapeHtml(r.orderNumber)}</td>
+          <td>${escapeHtml(r.styleNumber)}</td>
+          <td style="text-align: right;">${Number(r.inspectedQuantity) || 0}</td>
+          <td style="text-align: right;">${Number(r.totalDefectQuantity) || 0}</td>
           <td style="text-align: right; font-weight: bold;">${getReportOql(r, settings.oqlDecimals).toFixed(2)}%</td>
-          <td style="text-align: center;"><span class="${r.inspectionResult === 'PASSED' ? 'badge-passed' : 'badge-failed'}">${r.inspectionResult}</span></td>
+          <td style="text-align: center;"><span class="${badgeClass}">${escapeHtml(r.inspectionResult)}</span></td>
         </tr>
       `;
     });
@@ -171,7 +173,7 @@ export const ReportsView: React.FC = () => {
                   isSelected ? 'text-sky-700 font-bold' : 'text-slate-400'
                 }`}
               >
-                {isSelected ? '&bull; Active Selection' : 'Click to preview'}
+                {isSelected ? '• Active Selection' : 'Click to preview'}
               </span>
             </button>
           );

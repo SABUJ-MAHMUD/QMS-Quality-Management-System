@@ -16,6 +16,7 @@ import { findDuplicateReportIds } from '../utils/dashboardAnalytics';
 import { firestoreService } from '../services/firestoreService';
 import { ensureFirestoreOnline, testConnection } from '../lib/firebase';
 import { isNavigatorOnline } from '../utils/firebaseConnection';
+import { isValidUserRole, SUPER_ADMIN_EMAIL } from '../utils/authSecurity';
 
 interface NotificationItem {
   id: string;
@@ -232,7 +233,15 @@ const scheduleStorageWrite = (key: string, value: unknown, delayMs: number = 0):
       const serialized = typeof value === 'string' ? value : JSON.stringify(value);
       localStorage.setItem(key, serialized);
     } catch {
-      // ignore storage quota errors
+      // If localStorage hits browser ~5MB limit at 3,000+ reports, cache recent 1,500 reports locally
+      // while Cloud Firestore continues holding 100% of all reports safely.
+      if (key === STORAGE_KEYS.REPORTS && Array.isArray(value) && value.length > 1500) {
+        try {
+          localStorage.setItem(key, JSON.stringify(value.slice(0, 1500)));
+        } catch {
+          // ignore if storage is still constrained
+        }
+      }
     }
   };
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -278,22 +287,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     defectGroupId: string;
     quantity?: number;
   } | null>(null);
+  const SESSION_AUTH_KEY = 'gqa_oql_session_auth_v1';
+  const SESSION_ROLE_KEY = 'gqa_oql_session_role_v1';
+  const SESSION_ACCOUNT_ROLE_KEY = 'gqa_oql_session_account_role_v1';
+  const SESSION_EMAIL_KEY = 'gqa_oql_session_email_v1';
+  const SESSION_NAME_KEY = 'gqa_oql_session_name_v1';
+
+  const safeSessionGet = (key: string): string | null => {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return null;
+      return window.sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  };
+
   const [currentUserRole, setCurrentUserRole] = useState<UserRole>(() => {
-    return (safeStorageGet(STORAGE_KEYS.USER_ROLE) as UserRole) || 'Admin';
+    const sess = safeSessionGet(SESSION_ROLE_KEY);
+    if (isValidUserRole(sess)) return sess;
+    const saved = safeStorageGet(STORAGE_KEYS.USER_ROLE);
+    return isValidUserRole(saved) ? saved : 'Viewer';
   });
 
   const [accountRole, setAccountRole] = useState<UserRole>(() => {
-    const saved = safeStorageGet('NFL_QMS_ACCOUNT_ROLE') as UserRole | null;
-    if (saved) return saved;
-    return (safeStorageGet(STORAGE_KEYS.USER_ROLE) as UserRole) || 'Admin';
+    const sess = safeSessionGet(SESSION_ACCOUNT_ROLE_KEY);
+    if (isValidUserRole(sess)) return sess;
+    const saved = safeStorageGet('NFL_QMS_ACCOUNT_ROLE');
+    return isValidUserRole(saved) ? saved : 'Viewer';
   });
 
   const [currentUserEmail, setCurrentUserEmail] = useState<string>(() => {
-    return safeStorageGet('NFL_QMS_USER_EMAIL') || 'quality.engineer.bd@gmail.com';
+    return safeSessionGet(SESSION_EMAIL_KEY) || safeStorageGet('NFL_QMS_USER_EMAIL') || '';
   });
 
   const [currentUserName, setCurrentUserName] = useState<string>(() => {
-    return safeStorageGet('NFL_QMS_USER_NAME') || 'Quality Admin (Lead)';
+    return safeSessionGet(SESSION_NAME_KEY) || safeStorageGet('NFL_QMS_USER_NAME') || 'QMS User';
   });
 
   const [theme, setThemeState] = useState<'light' | 'dark'>(() => {
@@ -329,8 +357,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setThemeState(newTheme);
   };
 
-  const SESSION_AUTH_KEY = 'gqa_oql_session_auth_v1';
-
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     try {
       // Ensure legacy permanent auth token is cleared so closing the app/browser always logs out
@@ -360,9 +386,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     if (userProfile) {
-      const isSuperAdmin = userProfile.email.toLowerCase().trim() === 'quality.engineer.bd@gmail.com';
-      const effectiveRole: UserRole = isSuperAdmin ? 'Admin' : (userProfile.role || 'QMS Manager');
-      const effectiveName = userProfile.name || (isSuperAdmin ? 'Quality Engineer (Admin)' : 'QMS Officer');
+      const isSuperAdmin = userProfile.email.toLowerCase().trim() === SUPER_ADMIN_EMAIL;
+      const requestedRole = isValidUserRole(userProfile.role) ? userProfile.role : 'Viewer';
+      const effectiveRole: UserRole = isSuperAdmin ? 'Admin' : requestedRole;
+      const effectiveName = userProfile.name || (isSuperAdmin ? 'Quality Lead Admin' : 'QMS Officer');
 
       setCurrentUserRole(effectiveRole);
       setAccountRole(effectiveRole);
@@ -370,6 +397,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCurrentUserName(effectiveName);
 
       try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.setItem(SESSION_ROLE_KEY, effectiveRole);
+          window.sessionStorage.setItem(SESSION_ACCOUNT_ROLE_KEY, effectiveRole);
+          window.sessionStorage.setItem(SESSION_EMAIL_KEY, userProfile.email);
+          window.sessionStorage.setItem(SESSION_NAME_KEY, effectiveName);
+        }
         localStorage.setItem(STORAGE_KEYS.USER_ROLE, effectiveRole);
         localStorage.setItem('NFL_QMS_ACCOUNT_ROLE', effectiveRole);
         localStorage.setItem('NFL_QMS_USER_EMAIL', userProfile.email);
@@ -380,9 +413,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const effectiveNextRole = userProfile
-      ? userProfile.email.toLowerCase().trim() === 'quality.engineer.bd@gmail.com'
+      ? userProfile.email.toLowerCase().trim() === SUPER_ADMIN_EMAIL
         ? 'Admin'
-        : userProfile.role || 'QMS Manager'
+        : isValidUserRole(userProfile.role)
+        ? userProfile.role
+        : 'Viewer'
       : currentUserRole;
 
     if (targetTab) {
@@ -397,9 +432,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logout = () => {
     setIsAuthenticated(false);
+    setCurrentUserRole('Viewer');
+    setAccountRole('Viewer');
     try {
       if (typeof window !== 'undefined' && window.sessionStorage) {
         window.sessionStorage.removeItem(SESSION_AUTH_KEY);
+        window.sessionStorage.removeItem(SESSION_ROLE_KEY);
+        window.sessionStorage.removeItem(SESSION_ACCOUNT_ROLE_KEY);
+        window.sessionStorage.removeItem(SESSION_EMAIL_KEY);
+        window.sessionStorage.removeItem(SESSION_NAME_KEY);
       }
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem(STORAGE_KEYS.AUTH);
@@ -737,6 +778,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearAllData = async () => {
+    if (!canManageSettings) {
+      addNotification('error', 'Permission denied: Only Admin or QMS Manager can wipe workspace data.');
+      return;
+    }
     setReports([]);
     setCapas([]);
     setMonitoringRecords([]);
@@ -772,6 +817,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateSettings = (newSettings: Partial<AppSettings>) => {
+    if (!canManageSettings) {
+      addNotification('error', 'Permission denied: Only Admin or QMS Manager can update settings.');
+      return;
+    }
     setSettings((prev) => ({ ...prev, ...newSettings }));
     addNotification('success', 'QMS system settings updated successfully.');
   };
