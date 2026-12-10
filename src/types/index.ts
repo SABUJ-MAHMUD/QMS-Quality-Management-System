@@ -185,6 +185,7 @@ export interface RegisteredUser {
   role: UserRole;
   passwordHash?: string;
   requiresPasswordSetup?: boolean;
+  passwordSetExplicitly?: boolean;
   /** @deprecated Legacy plaintext field migrated on load and never persisted */
   password?: string;
   isVerified: boolean;

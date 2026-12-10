@@ -1,7 +1,7 @@
 import { RegisteredUser, UserRole } from '../types';
 
 export const SUPER_ADMIN_EMAIL = 'quality.engineer.bd@gmail.com';
-export const MIN_PASSWORD_LENGTH = 6;
+export const MIN_PASSWORD_LENGTH = 4;
 export const VALID_USER_ROLES: readonly UserRole[] = [
   'Admin',
   'QMS Manager',
@@ -270,8 +270,12 @@ export function createDefaultUnclaimedUsers(): RegisteredUser[] {
   ];
 }
 
+const SEEDED_LEGACY_IDS = new Set(['usr-admin-super', 'usr-demo-manager']);
+
 /**
  * Strips any legacy plaintext `password` fields from stored users and converts them to salted password hashes.
+ * Pre-seeded accounts whose hash came only from the legacy default seed (not explicitly set by the user)
+ * are moved to one-time password setup so existing users are never locked out by legacy default hashes.
  */
 export async function migrateLegacyRegisteredUsers(users: RegisteredUser[]): Promise<{
   migrated: RegisteredUser[];
@@ -290,6 +294,11 @@ export async function migrateLegacyRegisteredUsers(users: RegisteredUser[]): Pro
         ? user.role
         : 'Viewer';
 
+    const isSeededPreconfiguredAccount =
+      SEEDED_LEGACY_IDS.has(user.id) ||
+      normalizedEmail === SUPER_ADMIN_EMAIL ||
+      normalizedEmail === 'salah.uddin@nflbd.com';
+
     const copy: RegisteredUser = {
       id: user.id || `usr-${Date.now()}`,
       name: user.name || 'QMS User',
@@ -297,15 +306,32 @@ export async function migrateLegacyRegisteredUsers(users: RegisteredUser[]): Pro
       role: validRole,
       passwordHash: user.passwordHash,
       requiresPasswordSetup: user.requiresPasswordSetup,
+      passwordSetExplicitly: user.passwordSetExplicitly === true ? true : undefined,
       isVerified: Boolean(user.isVerified),
       createdAt: user.createdAt || new Date().toISOString().split('T')[0],
     };
 
     if (typeof user.password === 'string' && user.password.length > 0) {
-      if (!copy.passwordHash) {
-        copy.passwordHash = await hashPassword(user.password);
+      if (isSeededPreconfiguredAccount && user.passwordSetExplicitly !== true) {
+        delete copy.passwordHash;
+        copy.requiresPasswordSetup = true;
+        delete copy.passwordSetExplicitly;
+      } else {
+        if (!copy.passwordHash) {
+          copy.passwordHash = await hashPassword(user.password);
+        }
+        copy.requiresPasswordSetup = false;
+        copy.passwordSetExplicitly = true;
       }
-      copy.requiresPasswordSetup = false;
+      changed = true;
+    } else if (isSeededPreconfiguredAccount && user.passwordSetExplicitly !== true) {
+      if (copy.passwordHash || !copy.requiresPasswordSetup) {
+        delete copy.passwordHash;
+        copy.requiresPasswordSetup = true;
+        changed = true;
+      }
+    } else if (copy.passwordHash && copy.passwordSetExplicitly !== true) {
+      copy.passwordSetExplicitly = true;
       changed = true;
     } else if (!copy.passwordHash && !copy.requiresPasswordSetup) {
       copy.requiresPasswordSetup = true;

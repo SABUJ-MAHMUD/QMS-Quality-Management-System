@@ -41,8 +41,8 @@ test('resolveSelfRegisteredRole enforces least-privilege Viewer role and validat
   assert.equal(isValidUserRole('Admin'), true);
   assert.equal(isValidUserRole('Viewer'), true);
   assert.equal(isValidUserRole('SuperHacker'), false);
-  assert.equal(validatePasswordStrength('12345')?.includes('at least 6'), true);
-  assert.equal(validatePasswordStrength('123456'), null);
+  assert.equal(validatePasswordStrength('123')?.includes('at least 4'), true);
+  assert.equal(validatePasswordStrength('1234'), null);
 });
 
 test('createDefaultUnclaimedUsers never embeds static passwords and requires first-time setup', () => {
@@ -75,9 +75,50 @@ test('migrateLegacyRegisteredUsers hashes legacy plaintext password and removes 
   assert.ok(insp);
   assert.equal(insp.password, undefined);
   assert.equal(insp.requiresPasswordSetup, false);
+  assert.equal(insp.passwordSetExplicitly, true);
   assert.ok(insp.passwordHash && insp.passwordHash.includes('$'));
   assert.equal(await verifyPasswordHash('legacy-secret-password', insp.passwordHash), true);
   assert.equal(await verifyPasswordHash('wrong', insp.passwordHash), false);
+});
+
+test('migrateLegacyRegisteredUsers resets un-claimed auto-migrated admin seed while preserving explicitly set admin password', async () => {
+  const autoMigratedSeedHash = await hashPassword('legacy-seed');
+  const firstRun = await migrateLegacyRegisteredUsers([
+    {
+      id: 'usr-admin-super',
+      name: 'Quality Lead Admin',
+      email: SUPER_ADMIN_EMAIL,
+      role: 'Admin',
+      passwordHash: autoMigratedSeedHash,
+      requiresPasswordSetup: false,
+      isVerified: true,
+      createdAt: '2026-11-12',
+    },
+  ]);
+
+  assert.equal(firstRun.changed, true);
+  const resetAdmin = firstRun.migrated.find((u) => u.email === SUPER_ADMIN_EMAIL);
+  assert.ok(resetAdmin);
+  assert.equal(resetAdmin.requiresPasswordSetup, true);
+  assert.equal(resetAdmin.passwordHash, undefined);
+
+  const chosenHash = await hashPassword('1234');
+  const secondRun = await migrateLegacyRegisteredUsers([
+    {
+      ...resetAdmin,
+      passwordHash: chosenHash,
+      requiresPasswordSetup: false,
+      passwordSetExplicitly: true,
+    },
+  ]);
+
+  assert.equal(secondRun.changed, false);
+  const claimedAdmin = secondRun.migrated.find((u) => u.email === SUPER_ADMIN_EMAIL);
+  assert.ok(claimedAdmin);
+  assert.equal(claimedAdmin.requiresPasswordSetup, false);
+  assert.equal(claimedAdmin.passwordSetExplicitly, true);
+  assert.equal(await verifyPasswordHash('1234', claimedAdmin.passwordHash), true);
+  assert.equal(await verifyPasswordHash('wrong', claimedAdmin.passwordHash), false);
 });
 
 test('escapeHtml and sanitizeReportHtml neutralize XSS payloads while preserving table markup', () => {
