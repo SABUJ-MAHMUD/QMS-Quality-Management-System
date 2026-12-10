@@ -106,6 +106,34 @@
         "host": { "type": "string", "description": "Sanitized host identifier", "maxLength": 128 }
       },
       "required": ["version", "builtAt", "host"]
+    },
+    "AppUser": {
+      "title": "AppUser",
+      "description": "Registered QMS workspace user profile with usage telemetry, role delegation, and Admin approval status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Deterministic safe document ID derived from normalized email", "maxLength": 128 },
+        "name": { "type": "string", "description": "User full name or title", "maxLength": 120 },
+        "email": { "type": "string", "description": "Normalized lowercase user email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["Admin", "QMS Manager", "QMS Executive", "Viewer"], "description": "Active effective access role" },
+        "requestedRole": { "type": "string", "enum": ["Admin", "QMS Manager", "QMS Executive", "Viewer"], "description": "Role selected during account registration", "maxLength": 32 },
+        "adminRequestStatus": { "type": "string", "enum": ["none", "pending", "approved", "rejected"], "description": "Approval status when Admin role is requested", "maxLength": 24 },
+        "passwordHash": { "type": "string", "description": "Salted PBKDF2-SHA256 password hash", "maxLength": 256 },
+        "requiresPasswordSetup": { "type": "boolean", "description": "True if user must complete one-time password setup" },
+        "passwordSetExplicitly": { "type": "boolean", "description": "True once user explicitly chose their own password" },
+        "grantedBy": { "type": "string", "description": "Super Admin email that granted or updated privileges", "maxLength": 160 },
+        "platform": { "type": "string", "description": "Registration/active platform (Mobile or Desktop)", "maxLength": 32 },
+        "deviceInfo": { "type": "string", "description": "OS and browser label for usage auditing", "maxLength": 80 },
+        "appHost": { "type": "string", "description": "App link hostname used to access the workspace", "maxLength": 128 },
+        "loginCount": { "type": "number", "description": "Cumulative count of sign-ins and workspace opens" },
+        "lastAdminAlertAt": { "type": "string", "description": "ISO timestamp of latest Admin registration request or Admin login notification", "maxLength": 64 },
+        "createdAt": { "type": "string", "description": "ISO registration timestamp", "maxLength": 64 },
+        "lastLoginAt": { "type": "string", "description": "ISO timestamp of most recent sign-in or session open", "maxLength": 64 },
+        "lastSeenAt": { "type": "string", "description": "ISO timestamp of active tab presence heartbeat", "maxLength": 64 },
+        "sessionActive": { "type": "boolean", "description": "False once user explicitly signs out" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of last profile or role update", "maxLength": 64 }
+      },
+      "required": ["id", "name", "email", "role", "requiresPasswordSetup", "passwordSetExplicitly", "createdAt", "lastLoginAt"]
     }
   },
   "firestore": {
@@ -132,6 +160,10 @@
     "/app_releases/{hostId}": {
       "schema": { "$ref": "#/entities/AppRelease" },
       "description": "Live application build version manifest per deployment host"
+    },
+    "/app_users/{userId}": {
+      "schema": { "$ref": "#/entities/AppUser" },
+      "description": "Registered workspace users directory and role access control"
     }
   }
 }

@@ -1,4 +1,4 @@
-import { RegisteredUser, UserRole } from '../types';
+import { AdminRequestStatus, RegisteredUser, UserRole } from '../types';
 
 export const SUPER_ADMIN_EMAIL = 'quality.engineer.bd@gmail.com';
 export const MIN_PASSWORD_LENGTH = 4;
@@ -23,10 +23,143 @@ export function isValidUserRole(role: unknown): role is UserRole {
 
 /**
  * Enforces least-privilege role assignment during public self-registration.
- * Public visitors cannot self-assign Admin, QMS Manager, or QMS Executive privileges.
+ * Public visitors cannot self-assign Admin privileges without Super Admin approval.
  */
 export function resolveSelfRegisteredRole(): UserRole {
   return 'Viewer';
+}
+
+export function resolveRegistrationAssignment(
+  selectedRole: UserRole,
+  email?: string
+): {
+  requestedRole: UserRole;
+  effectiveRole: UserRole;
+  adminRequestStatus: AdminRequestStatus;
+  requiresSuperAdminNotification: boolean;
+} {
+  const normalized = normalizeEmail(email || '');
+  if (normalized === SUPER_ADMIN_EMAIL) {
+    return {
+      requestedRole: 'Admin',
+      effectiveRole: 'Admin',
+      adminRequestStatus: 'approved',
+      requiresSuperAdminNotification: false,
+    };
+  }
+
+  if (selectedRole === 'Admin') {
+    return {
+      requestedRole: 'Admin',
+      effectiveRole: 'Viewer',
+      adminRequestStatus: 'pending',
+      requiresSuperAdminNotification: true,
+    };
+  }
+
+  const safeNonAdminRole: UserRole =
+    selectedRole === 'QMS Manager' || selectedRole === 'QMS Executive'
+      ? selectedRole
+      : 'Viewer';
+
+  return {
+    requestedRole: safeNonAdminRole,
+    effectiveRole: safeNonAdminRole,
+    adminRequestStatus: 'none',
+    requiresSuperAdminNotification: false,
+  };
+}
+
+export function resolveEffectiveAccountRole(user: {
+  email?: string;
+  role?: string;
+  grantedBy?: string;
+}): UserRole {
+  const email = normalizeEmail(user?.email || '');
+  if (email === SUPER_ADMIN_EMAIL) return 'Admin';
+  if (user?.role === 'Admin' && normalizeEmail(user?.grantedBy || '') === SUPER_ADMIN_EMAIL) {
+    return 'Admin';
+  }
+  if (user?.role === 'QMS Manager') return 'QMS Manager';
+  if (user?.role === 'QMS Executive') return 'QMS Executive';
+  return 'Viewer';
+}
+
+export function shouldNotifySuperAdminOnLogin(user: {
+  email?: string;
+  role?: string;
+  requestedRole?: string;
+  adminRequestStatus?: string;
+}): boolean {
+  const email = normalizeEmail(user?.email || '');
+  if (!email || email === SUPER_ADMIN_EMAIL) return false;
+  if (user?.role === 'Admin') return true;
+  if (user?.requestedRole === 'Admin' && user?.adminRequestStatus === 'pending') return true;
+  if (user?.adminRequestStatus === 'pending') return true;
+  return false;
+}
+
+export function detectUserPlatform(): 'Mobile' | 'Desktop' {
+  if (typeof navigator === 'undefined') return 'Desktop';
+  const ua = navigator.userAgent || '';
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua)
+    ? 'Mobile'
+    : 'Desktop';
+}
+
+export function detectDeviceInfo(): string {
+  if (typeof navigator === 'undefined') return 'Desktop • Web';
+  const ua = navigator.userAgent || '';
+  let os = 'Desktop';
+  if (/Android/i.test(ua)) os = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  let browser = 'Browser';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/OPR\//i.test(ua) || /Opera/i.test(ua)) browser = 'Opera';
+  else if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = 'Safari';
+
+  return `${os} • ${browser}`.slice(0, 80);
+}
+
+export function detectAppHost(): string {
+  if (typeof window === 'undefined' || !window.location?.hostname) return 'web-app';
+  return String(window.location.hostname).trim().slice(0, 128) || 'web-app';
+}
+
+export const ONLINE_PRESENCE_WINDOW_MS = 10 * 60 * 1000;
+
+export function isLegacyUnclaimedDemoUser(user: {
+  id?: string;
+  email?: string;
+  passwordSetExplicitly?: boolean;
+}): boolean {
+  const email = normalizeEmail(user?.email || '');
+  const isLegacyDemoAccount =
+    user?.id === 'usr-demo-manager' || email === 'salah.uddin@nflbd.com';
+  return isLegacyDemoAccount && user?.passwordSetExplicitly !== true;
+}
+
+export function isUserOnlineNow(
+  user: {
+    lastSeenAt?: string;
+    lastLoginAt?: string;
+    sessionActive?: boolean;
+  },
+  nowMs: number = Date.now()
+): boolean {
+  if (user?.sessionActive === false) return false;
+  const candidate = String(user?.lastSeenAt || user?.lastLoginAt || '').trim();
+  // Require an actual ISO timestamp with time component so legacy YYYY-MM-DD seed dates never appear online
+  if (!candidate || candidate.length <= 10) return false;
+  const parsedMs = Date.parse(candidate);
+  if (!Number.isFinite(parsedMs)) return false;
+  return nowMs - parsedMs >= -60_000 && nowMs - parsedMs <= ONLINE_PRESENCE_WINDOW_MS;
 }
 
 export function validatePasswordStrength(password: string): string | null {
@@ -247,6 +380,28 @@ export async function verifyPasswordHash(password: string, storedHash: string | 
   return false;
 }
 
+export function emailToUserDocId(email: string): string {
+  const clean = normalizeEmail(email);
+  return `u_${bytesToHex(sha256Bytes(encodeUtf8(clean))).slice(0, 40)}`;
+}
+
+export function generateRememberToken(): string {
+  return bytesToHex(getRandomSaltBytes(32));
+}
+
+export function hashRememberToken(token: string): string {
+  const clean = String(token || '').trim();
+  if (!clean) return '';
+  return `sha256$${bytesToHex(sha256Bytes(encodeUtf8(clean)))}`;
+}
+
+export function verifyRememberToken(token: string | undefined, storedHash: string | undefined): boolean {
+  if (!token || !storedHash) return false;
+  const computed = hashRememberToken(token);
+  if (!computed) return false;
+  return constantTimeEqual(computed, storedHash);
+}
+
 export function createDefaultUnclaimedUsers(): RegisteredUser[] {
   return [
     {
@@ -254,15 +409,6 @@ export function createDefaultUnclaimedUsers(): RegisteredUser[] {
       name: 'Quality Lead Admin',
       email: SUPER_ADMIN_EMAIL,
       role: 'Admin',
-      requiresPasswordSetup: true,
-      isVerified: true,
-      createdAt: '2026-11-12',
-    },
-    {
-      id: 'usr-demo-manager',
-      name: 'Salah Uddin (QMS Manager)',
-      email: 'salah.uddin@nflbd.com',
-      role: 'QMS Manager',
       requiresPasswordSetup: true,
       isVerified: true,
       createdAt: '2026-11-12',
@@ -287,26 +433,47 @@ export async function migrateLegacyRegisteredUsers(users: RegisteredUser[]): Pro
   for (const user of users) {
     if (!user || typeof user.email !== 'string') continue;
     const normalizedEmail = normalizeEmail(user.email);
-    const validRole: UserRole =
-      normalizedEmail === SUPER_ADMIN_EMAIL
-        ? 'Admin'
-        : isValidUserRole(user.role)
-        ? user.role
-        : 'Viewer';
+
+    // Drop legacy unclaimed non-admin demo seed so shared link users cannot claim QMS Manager
+    if (
+      (user.id === 'usr-demo-manager' || normalizedEmail === 'salah.uddin@nflbd.com') &&
+      user.passwordSetExplicitly !== true
+    ) {
+      changed = true;
+      continue;
+    }
+
+    const validRole: UserRole = resolveEffectiveAccountRole({
+      email: normalizedEmail,
+      role: user.role,
+      grantedBy: user.grantedBy,
+    });
+    if (user.role !== validRole) {
+      changed = true;
+    }
 
     const isSeededPreconfiguredAccount =
       SEEDED_LEGACY_IDS.has(user.id) ||
-      normalizedEmail === SUPER_ADMIN_EMAIL ||
-      normalizedEmail === 'salah.uddin@nflbd.com';
+      normalizedEmail === SUPER_ADMIN_EMAIL;
 
     const copy: RegisteredUser = {
       id: user.id || `usr-${Date.now()}`,
       name: user.name || 'QMS User',
       email: normalizedEmail,
       role: validRole,
+      requestedRole: user.requestedRole,
+      adminRequestStatus: user.adminRequestStatus,
       passwordHash: user.passwordHash,
       requiresPasswordSetup: user.requiresPasswordSetup,
       passwordSetExplicitly: user.passwordSetExplicitly === true ? true : undefined,
+      grantedBy: user.grantedBy,
+      platform: user.platform,
+      deviceInfo: user.deviceInfo,
+      appHost: user.appHost,
+      loginCount: user.loginCount,
+      lastLoginAt: user.lastLoginAt,
+      updatedAt: user.updatedAt,
+      rememberTokenHash: user.rememberTokenHash,
       isVerified: Boolean(user.isVerified),
       createdAt: user.createdAt || new Date().toISOString().split('T')[0],
     };

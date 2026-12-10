@@ -20,7 +20,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ collapsed = false }) => {
-  const { activeTab, setActiveTab, reports, logout, theme, toggleTheme, currentUserRole, canUpload } = useApp();
+  const { activeTab, setActiveTab, reports, logout, theme, toggleTheme, canUpload, canManageSettings, isSuperAdmin, pendingAdminRequestCount } = useApp();
 
   const allNavItems = [
     {
@@ -64,13 +64,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed = false }) => {
       id: 'settings',
       label: 'Settings',
       icon: SettingsIcon,
-      badge: null,
+      badge: isSuperAdmin && pendingAdminRequestCount > 0 ? `${pendingAdminRequestCount} Req` : null,
+      badgeColor: 'bg-amber-500 text-white border-amber-400 font-bold animate-pulse',
     },
   ];
 
   const navItems = allNavItems.filter((item) => {
     if (item.id === 'upload' && !canUpload) return false;
-    if (item.id === 'settings' && currentUserRole === 'Viewer') return false;
+    if (item.id === 'settings' && !canManageSettings) return false;
     return true;
   });
 

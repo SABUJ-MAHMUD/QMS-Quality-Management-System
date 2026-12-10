@@ -66,5 +66,75 @@ service cloud.firestore {
       allow create, update: if isValidId(hostId) && isValidAppRelease(incoming());
       allow delete: if false;
     }
+
+    function isValidAppUser(data, userId) {
+      return data.keys().hasAll(['id', 'name', 'email', 'role', 'requiresPasswordSetup', 'passwordSetExplicitly', 'createdAt', 'lastLoginAt']) &&
+        data.keys().hasOnly(['id', 'name', 'email', 'role', 'requestedRole', 'adminRequestStatus', 'passwordHash', 'requiresPasswordSetup', 'passwordSetExplicitly', 'grantedBy', 'platform', 'deviceInfo', 'appHost', 'loginCount', 'lastAdminAlertAt', 'createdAt', 'lastLoginAt', 'lastSeenAt', 'sessionActive', 'updatedAt']) &&
+        data.id is string && data.id == userId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.role is string && data.role in ['Admin', 'QMS Manager', 'QMS Executive', 'Viewer'] &&
+        (!('requestedRole' in data) || (data.requestedRole is string && data.requestedRole in ['Admin', 'QMS Manager', 'QMS Executive', 'Viewer'] && data.requestedRole.size() <= 32)) &&
+        (!('adminRequestStatus' in data) || (data.adminRequestStatus is string && data.adminRequestStatus in ['none', 'pending', 'approved', 'rejected'] && data.adminRequestStatus.size() <= 24)) &&
+        data.requiresPasswordSetup is bool &&
+        data.passwordSetExplicitly is bool &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        data.lastLoginAt is string && data.lastLoginAt.size() > 0 && data.lastLoginAt.size() <= 64 &&
+        (!('lastSeenAt' in data) || (data.lastSeenAt is string && data.lastSeenAt.size() <= 64)) &&
+        (!('sessionActive' in data) || data.sessionActive is bool) &&
+        (!('passwordHash' in data) || (data.passwordHash is string && data.passwordHash.size() > 0 && data.passwordHash.size() <= 256)) &&
+        (!('grantedBy' in data) || (data.grantedBy is string && data.grantedBy.size() <= 160)) &&
+        (!('platform' in data) || (data.platform is string && data.platform.size() <= 32)) &&
+        (!('deviceInfo' in data) || (data.deviceInfo is string && data.deviceInfo.size() <= 80)) &&
+        (!('appHost' in data) || (data.appHost is string && data.appHost.size() <= 128)) &&
+        (!('loginCount' in data) || (data.loginCount is number && data.loginCount >= 0 && data.loginCount <= 1000000)) &&
+        (!('lastAdminAlertAt' in data) || (data.lastAdminAlertAt is string && data.lastAdminAlertAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    // 7. Registered App Users Directory, Usage Telemetry & Role Access Control
+    match /app_users/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if true;
+      allow create: if isValidId(userId) &&
+        isValidAppUser(incoming(), userId) &&
+        (!('grantedBy' in incoming()) || incoming().grantedBy == '') &&
+        (!('adminRequestStatus' in incoming()) || incoming().adminRequestStatus in ['none', 'pending']) &&
+        (
+          (incoming().email == 'quality.engineer.bd@gmail.com' && incoming().role == 'Admin') ||
+          (incoming().email != 'quality.engineer.bd@gmail.com' && incoming().role in ['QMS Manager', 'QMS Executive', 'Viewer'])
+        );
+      allow update: if isValidId(userId) &&
+        isValidAppUser(incoming(), userId) &&
+        incoming().id == resource.data.id &&
+        incoming().email == resource.data.email &&
+        incoming().createdAt == resource.data.createdAt &&
+        (
+          (
+            incoming().role == resource.data.role &&
+            (
+              (!('grantedBy' in resource.data) && (!('grantedBy' in incoming()) || incoming().grantedBy == '')) ||
+              (('grantedBy' in resource.data) && ('grantedBy' in incoming()) && incoming().grantedBy == resource.data.grantedBy)
+            ) &&
+            (
+              !('adminRequestStatus' in incoming()) ||
+              incoming().adminRequestStatus in ['none', 'pending'] ||
+              (('adminRequestStatus' in resource.data) && incoming().adminRequestStatus == resource.data.adminRequestStatus)
+            ) &&
+            incoming().diff(resource.data).affectedKeys().hasOnly(['name', 'passwordHash', 'requiresPasswordSetup', 'passwordSetExplicitly', 'lastLoginAt', 'lastSeenAt', 'sessionActive', 'platform', 'deviceInfo', 'appHost', 'loginCount', 'requestedRole', 'adminRequestStatus', 'lastAdminAlertAt', 'updatedAt'])
+          ) ||
+          (
+            incoming().email != 'quality.engineer.bd@gmail.com' &&
+            (
+              (incoming().grantedBy == 'quality.engineer.bd@gmail.com' && incoming().role == 'Admin' && incoming().adminRequestStatus == 'approved') ||
+              (incoming().role in ['QMS Manager', 'QMS Executive', 'Viewer'] && incoming().grantedBy == '' && incoming().adminRequestStatus in ['none', 'rejected'])
+            ) &&
+            incoming().diff(resource.data).affectedKeys().hasOnly(['role', 'grantedBy', 'adminRequestStatus', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) &&
+        resource != null &&
+        resource.data.email != 'quality.engineer.bd@gmail.com';
+    }
   }
 }

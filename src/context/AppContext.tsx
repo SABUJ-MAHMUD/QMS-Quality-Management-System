@@ -9,6 +9,7 @@ import {
   UserRole,
   GlobalFilterState,
   AppSettings,
+  AppUserRecord,
 } from '../types';
 import { INITIAL_DEFECT_GROUPS, INITIAL_DEFECT_MASTER } from '../data/defectMasterData';
 import { calculateReportOql, calculateAggregatedOql, calculatePassRate, filterReports, getFinancialYear, normalizeFloorName, getReportSource, normalizeReportSourceSelection, buildResetFilterState, getReportOql } from '../utils/oqlCalculator';
@@ -16,7 +17,24 @@ import { findDuplicateReportIds } from '../utils/dashboardAnalytics';
 import { firestoreService } from '../services/firestoreService';
 import { ensureFirestoreOnline, testConnection } from '../lib/firebase';
 import { isNavigatorOnline } from '../utils/firebaseConnection';
-import { isValidUserRole, SUPER_ADMIN_EMAIL } from '../utils/authSecurity';
+import {
+  detectAppHost,
+  detectDeviceInfo,
+  detectUserPlatform,
+  isLegacyUnclaimedDemoUser,
+  isValidUserRole,
+  normalizeEmail,
+  resolveEffectiveAccountRole,
+  shouldNotifySuperAdminOnLogin,
+  SUPER_ADMIN_EMAIL,
+} from '../utils/authSecurity';
+import {
+  clearExplicitLogout,
+  clearRememberedLogin,
+  markExplicitLogout,
+  STORAGE_USERS_KEY,
+  tryAutoRestoreRememberedUser,
+} from '../utils/rememberSession';
 
 interface NotificationItem {
   id: string;
@@ -137,13 +155,27 @@ interface AppContextType {
   >;
 
   // Permission helpers
+  isSuperAdmin: boolean;
   canManageData: boolean;
   canUpload: boolean;
   canManageSettings: boolean;
   canSwitchRole: boolean;
+  pendingAdminRequests: AppUserRecord[];
+  pendingAdminRequestCount: number;
+  appUsers: AppUserRecord[];
+  isLoadingAppUsers: boolean;
+  refreshAppUsers: () => Promise<void>;
+  updateRegisteredAppUserRole: (
+    targetEmail: string,
+    nextRole: UserRole,
+    nextStatus?: 'none' | 'pending' | 'approved' | 'rejected'
+  ) => Promise<void>;
+  removeAppUser: (targetEmail: string) => Promise<void>;
 }
 
-// Clear legacy cached demo or test data on module startup
+const CACHED_APP_USERS_KEY = 'NFL_QMS_CACHED_APP_USERS_V1';
+
+// Clear legacy cached demo/test data and unclaimed demo user accounts on module startup
 try {
   if (typeof window !== 'undefined') {
     localStorage.removeItem('gqa_qms_reports_clean_v3');
@@ -153,6 +185,21 @@ try {
     localStorage.removeItem('gqa_qms_monitoring_clean_v3');
     localStorage.removeItem('gqa_qms_defect_groups_v3');
     localStorage.removeItem('gqa_qms_defect_master_v3');
+
+    [STORAGE_USERS_KEY, CACHED_APP_USERS_KEY].forEach((key) => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        const cleaned = parsed.filter((u: any) => !isLegacyUnclaimedDemoUser(u));
+        if (cleaned.length !== parsed.length) {
+          localStorage.setItem(key, JSON.stringify(cleaned));
+        }
+      } catch {
+        // ignore storage cleanup errors
+      }
+    });
   }
 } catch {
   // ignore
@@ -302,7 +349,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const [initialRememberedSession] = useState<{
+    email: string;
+    name: string;
+    role: UserRole;
+  } | null>(() => {
+    try {
+      if (safeSessionGet(SESSION_AUTH_KEY) === 'true') return null;
+      return tryAutoRestoreRememberedUser();
+    } catch {
+      return null;
+    }
+  });
+
   const [currentUserRole, setCurrentUserRole] = useState<UserRole>(() => {
+    if (initialRememberedSession) return initialRememberedSession.role;
     const sess = safeSessionGet(SESSION_ROLE_KEY);
     if (isValidUserRole(sess)) return sess;
     const saved = safeStorageGet(STORAGE_KEYS.USER_ROLE);
@@ -310,6 +371,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const [accountRole, setAccountRole] = useState<UserRole>(() => {
+    if (initialRememberedSession) return initialRememberedSession.role;
     const sess = safeSessionGet(SESSION_ACCOUNT_ROLE_KEY);
     if (isValidUserRole(sess)) return sess;
     const saved = safeStorageGet('NFL_QMS_ACCOUNT_ROLE');
@@ -317,10 +379,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   const [currentUserEmail, setCurrentUserEmail] = useState<string>(() => {
+    if (initialRememberedSession) return initialRememberedSession.email;
     return safeSessionGet(SESSION_EMAIL_KEY) || safeStorageGet('NFL_QMS_USER_EMAIL') || '';
   });
 
   const [currentUserName, setCurrentUserName] = useState<string>(() => {
+    if (initialRememberedSession) return initialRememberedSession.name;
     return safeSessionGet(SESSION_NAME_KEY) || safeStorageGet('NFL_QMS_USER_NAME') || 'QMS User';
   });
 
@@ -359,20 +423,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     try {
-      // Ensure legacy permanent auth token is cleared so closing the app/browser always logs out
+      // Ensure legacy permanent auth token is cleared
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem(STORAGE_KEYS.AUTH);
       }
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        return window.sessionStorage.getItem(SESSION_AUTH_KEY) === 'true';
+      if (safeSessionGet(SESSION_AUTH_KEY) === 'true') {
+        return true;
       }
-      return false;
+      return Boolean(initialRememberedSession);
     } catch {
       return false;
     }
   });
 
+  useEffect(() => {
+    if (!initialRememberedSession) return;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem(SESSION_AUTH_KEY, 'true');
+        window.sessionStorage.setItem(SESSION_ROLE_KEY, initialRememberedSession.role);
+        window.sessionStorage.setItem(SESSION_ACCOUNT_ROLE_KEY, initialRememberedSession.role);
+        window.sessionStorage.setItem(SESSION_EMAIL_KEY, initialRememberedSession.email);
+        window.sessionStorage.setItem(SESSION_NAME_KEY, initialRememberedSession.name);
+      }
+      localStorage.setItem(STORAGE_KEYS.USER_ROLE, initialRememberedSession.role);
+      localStorage.setItem('NFL_QMS_ACCOUNT_ROLE', initialRememberedSession.role);
+      localStorage.setItem('NFL_QMS_USER_EMAIL', initialRememberedSession.email);
+      localStorage.setItem('NFL_QMS_USER_NAME', initialRememberedSession.name);
+    } catch {
+      // ignore
+    }
+  }, [initialRememberedSession]);
+
   const login = (targetTab?: string, userProfile?: { email: string; name?: string; role?: UserRole }) => {
+    clearExplicitLogout();
     setIsAuthenticated(true);
     try {
       if (typeof window !== 'undefined' && window.sessionStorage) {
@@ -386,10 +470,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     if (userProfile) {
-      const isSuperAdmin = userProfile.email.toLowerCase().trim() === SUPER_ADMIN_EMAIL;
-      const requestedRole = isValidUserRole(userProfile.role) ? userProfile.role : 'Viewer';
-      const effectiveRole: UserRole = isSuperAdmin ? 'Admin' : requestedRole;
-      const effectiveName = userProfile.name || (isSuperAdmin ? 'Quality Lead Admin' : 'QMS Officer');
+      const isSuper = normalizeEmail(userProfile.email) === SUPER_ADMIN_EMAIL;
+      const effectiveRole: UserRole = isSuper
+        ? 'Admin'
+        : isValidUserRole(userProfile.role)
+        ? userProfile.role
+        : 'Viewer';
+      const effectiveName = userProfile.name || (isSuper ? 'Quality Lead Admin' : 'QMS User');
 
       setCurrentUserRole(effectiveRole);
       setAccountRole(effectiveRole);
@@ -412,8 +499,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    const effectiveNextRole = userProfile
-      ? userProfile.email.toLowerCase().trim() === SUPER_ADMIN_EMAIL
+    const effectiveNextRole: UserRole = userProfile
+      ? normalizeEmail(userProfile.email) === SUPER_ADMIN_EMAIL
         ? 'Admin'
         : isValidUserRole(userProfile.role)
         ? userProfile.role
@@ -421,7 +508,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       : currentUserRole;
 
     if (targetTab) {
-      if (effectiveNextRole === 'Viewer' && (targetTab === 'upload' || targetTab === 'settings')) {
+      if (effectiveNextRole !== 'Admin' && (targetTab === 'upload' || targetTab === 'settings')) {
         setActiveTab('dashboard');
       } else {
         setActiveTab(targetTab);
@@ -431,6 +518,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = () => {
+    const emailToSignOut = currentUserEmail;
+    if (emailToSignOut) {
+      void firestoreService.markUserSessionOffline(emailToSignOut);
+    }
+    markExplicitLogout();
     setIsAuthenticated(false);
     setCurrentUserRole('Viewer');
     setAccountRole('Viewer');
@@ -441,6 +533,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         window.sessionStorage.removeItem(SESSION_ACCOUNT_ROLE_KEY);
         window.sessionStorage.removeItem(SESSION_EMAIL_KEY);
         window.sessionStorage.removeItem(SESSION_NAME_KEY);
+        window.sessionStorage.removeItem('gqa_oql_presence_synced_v1');
       }
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem(STORAGE_KEYS.AUTH);
@@ -600,6 +693,433 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [isAuthenticated, syncGeneration]);
 
+  // Live role enforcement & session usage telemetry sync
+  useEffect(() => {
+    if (!isAuthenticated || !currentUserEmail) return;
+    const cleanEmail = normalizeEmail(currentUserEmail);
+
+    // 1-time per tab session presence sync so auto-restored/existing users show in Usage Directory
+    try {
+      const alreadySyncedEmail = window.sessionStorage?.getItem('gqa_oql_presence_synced_v1');
+      if (alreadySyncedEmail !== cleanEmail) {
+        window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', cleanEmail);
+        let localRecord: any = null;
+        try {
+          const rawLocal = localStorage.getItem(STORAGE_USERS_KEY);
+          if (rawLocal) {
+            const parsed = JSON.parse(rawLocal);
+            if (Array.isArray(parsed)) {
+              localRecord = parsed.find((u: any) => normalizeEmail(u?.email) === cleanEmail) || null;
+            }
+          }
+        } catch {
+          // ignore
+        }
+
+        const effectiveRoleForAlert = resolveEffectiveAccountRole({
+          email: cleanEmail,
+          role: localRecord?.role || accountRole,
+          grantedBy: localRecord?.grantedBy,
+        });
+        const triggerAlert = shouldNotifySuperAdminOnLogin({
+          email: cleanEmail,
+          role: effectiveRoleForAlert,
+          requestedRole: localRecord?.requestedRole,
+          adminRequestStatus: localRecord?.adminRequestStatus,
+        });
+
+        void firestoreService.syncAppUserRecord({
+          name: localRecord?.name || currentUserName || 'QMS User',
+          email: cleanEmail,
+          passwordHash: localRecord?.passwordHash,
+          requiresPasswordSetup: Boolean(localRecord?.requiresPasswordSetup),
+          passwordSetExplicitly: localRecord?.passwordHash ? true : Boolean(localRecord?.passwordSetExplicitly),
+          platform: detectUserPlatform(),
+          deviceInfo: detectDeviceInfo(),
+          appHost: detectAppHost(),
+          createdAt: localRecord?.createdAt,
+          initialRole: effectiveRoleForAlert,
+          requestedRole: localRecord?.requestedRole || effectiveRoleForAlert,
+          adminRequestStatus: localRecord?.adminRequestStatus,
+          incrementLogin: true,
+          triggerAdminAlert: triggerAlert,
+        });
+      }
+    } catch {
+      // ignore sessionStorage constraints
+    }
+
+    let hadRemoteDoc = false;
+    const unsubscribe = firestoreService.subscribeAppUserByEmail(cleanEmail, (remoteUser) => {
+      if (!remoteUser) {
+        if (hadRemoteDoc && cleanEmail !== SUPER_ADMIN_EMAIL) {
+          clearRememberedLogin();
+          try {
+            const rawLocal = localStorage.getItem(STORAGE_USERS_KEY);
+            if (rawLocal) {
+              const parsed = JSON.parse(rawLocal);
+              if (Array.isArray(parsed)) {
+                localStorage.setItem(
+                  STORAGE_USERS_KEY,
+                  JSON.stringify(parsed.filter((u: any) => normalizeEmail(u?.email) !== cleanEmail))
+                );
+              }
+            }
+          } catch {
+            // ignore
+          }
+          logout();
+          addNotification('warning', 'Your account access was removed by Super Admin.');
+        }
+        return;
+      }
+      hadRemoteDoc = true;
+      const resolved = resolveEffectiveAccountRole(remoteUser);
+      setAccountRole((prevAccountRole) => {
+        if (prevAccountRole !== resolved) {
+          setCurrentUserRole(resolved);
+          try {
+            window.sessionStorage?.setItem(SESSION_ROLE_KEY, resolved);
+            window.sessionStorage?.setItem(SESSION_ACCOUNT_ROLE_KEY, resolved);
+            localStorage.setItem(STORAGE_KEYS.USER_ROLE, resolved);
+            localStorage.setItem('NFL_QMS_ACCOUNT_ROLE', resolved);
+            const rawLocal = localStorage.getItem(STORAGE_USERS_KEY);
+            if (rawLocal) {
+              const parsed = JSON.parse(rawLocal);
+              if (Array.isArray(parsed)) {
+                const updatedLocal = parsed.map((u: any) =>
+                  normalizeEmail(u?.email) === cleanEmail
+                    ? {
+                        ...u,
+                        role: resolved,
+                        grantedBy: remoteUser.grantedBy,
+                        adminRequestStatus: remoteUser.adminRequestStatus,
+                      }
+                    : u
+                );
+                localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(updatedLocal));
+              }
+            }
+          } catch {
+            // ignore
+          }
+          addNotification(
+            resolved === 'Admin' ? 'success' : 'info',
+            resolved === 'Admin'
+              ? 'Super Admin approved your Admin & PDF Upload access.'
+              : `Your account access level is ${resolved}.`
+          );
+        }
+        return resolved;
+      });
+    });
+
+    // Gentle 4-minute heartbeat while tab is visible so live-online indicator stays accurate with minimal writes
+    let lastHeartbeatAt = Date.now();
+    const maybeSendHeartbeat = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isNavigatorOnline()) return;
+      const now = Date.now();
+      if (now - lastHeartbeatAt < 4 * 60 * 1000) return;
+      lastHeartbeatAt = now;
+      void firestoreService.syncSessionHeartbeat(cleanEmail);
+    };
+
+    const heartbeatTimer = window.setInterval(maybeSendHeartbeat, 60 * 1000);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        maybeSendHeartbeat();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
+    return () => {
+      unsubscribe();
+      window.clearInterval(heartbeatTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
+  }, [isAuthenticated, currentUserEmail]);
+
+  const [pendingAdminRequests, setPendingAdminRequests] = useState<AppUserRecord[]>([]);
+  const [appUsers, setAppUsers] = useState<AppUserRecord[]>([]);
+  const [isLoadingAppUsers, setIsLoadingAppUsers] = useState<boolean>(false);
+
+  // Single shared directory listener for Admin/Super Admin + Super Admin notification triggers
+  useEffect(() => {
+    const isSuper = normalizeEmail(currentUserEmail) === SUPER_ADMIN_EMAIL;
+    const isAdminSession = isSuper || accountRole === 'Admin' || currentUserRole === 'Admin';
+    if (!isAuthenticated || !isAdminSession) {
+      setPendingAdminRequests([]);
+      setAppUsers([]);
+      setIsLoadingAppUsers(false);
+      return;
+    }
+
+    // Seed immediately from sanitized local cache + active user so UI never flashes stale demo accounts or 0
+    const buildLocalSeed = (): AppUserRecord[] => {
+      const byEmail = new Map<string, AppUserRecord>();
+      const nowIso = new Date().toISOString();
+      const ingest = (raw: Partial<AppUserRecord>) => {
+        const email = normalizeEmail(raw?.email || '');
+        if (!email || isLegacyUnclaimedDemoUser({ id: raw?.id, email, passwordSetExplicitly: raw?.passwordSetExplicitly })) {
+          return;
+        }
+        const createdAt = raw.createdAt || nowIso.slice(0, 10);
+        byEmail.set(email, {
+          id: raw.id || email,
+          name: raw.name || 'QMS User',
+          email,
+          role: resolveEffectiveAccountRole({ email, role: raw.role, grantedBy: raw.grantedBy }),
+          requestedRole: raw.requestedRole,
+          adminRequestStatus: raw.adminRequestStatus || 'none',
+          requiresPasswordSetup: Boolean(raw.requiresPasswordSetup),
+          passwordSetExplicitly: Boolean(raw.passwordSetExplicitly),
+          grantedBy: raw.grantedBy,
+          platform: raw.platform || 'Desktop',
+          deviceInfo: raw.deviceInfo || raw.platform || 'Web',
+          appHost: raw.appHost || detectAppHost(),
+          loginCount: Math.max(1, Number(raw.loginCount || 1)),
+          lastLoginAt: raw.lastLoginAt || createdAt,
+          lastSeenAt: raw.lastSeenAt,
+          sessionActive: raw.sessionActive === false ? false : true,
+          createdAt,
+        });
+      };
+
+      try {
+        const rawCached = localStorage.getItem(CACHED_APP_USERS_KEY);
+        if (rawCached) {
+          const parsed = JSON.parse(rawCached);
+          if (Array.isArray(parsed)) parsed.forEach(ingest);
+        }
+        const rawReg = localStorage.getItem(STORAGE_USERS_KEY);
+        if (rawReg) {
+          const parsed = JSON.parse(rawReg);
+          if (Array.isArray(parsed)) {
+            parsed.forEach((u) => {
+              const email = normalizeEmail(u?.email || '');
+              if (email && !byEmail.has(email)) ingest(u);
+            });
+          }
+        }
+      } catch {
+        // ignore cache parse errors
+      }
+
+      const activeClean = normalizeEmail(currentUserEmail);
+      if (activeClean) {
+        const existing = byEmail.get(activeClean);
+        byEmail.set(activeClean, {
+          id: existing?.id || activeClean,
+          name: existing?.name || currentUserName || 'QMS User',
+          email: activeClean,
+          role: activeClean === SUPER_ADMIN_EMAIL ? 'Admin' : existing?.role || currentUserRole,
+          requestedRole: existing?.requestedRole,
+          adminRequestStatus: existing?.adminRequestStatus || 'none',
+          requiresPasswordSetup: Boolean(existing?.requiresPasswordSetup),
+          passwordSetExplicitly: Boolean(existing?.passwordSetExplicitly),
+          grantedBy: existing?.grantedBy,
+          platform: detectUserPlatform(),
+          deviceInfo: detectDeviceInfo(),
+          appHost: detectAppHost(),
+          loginCount: Math.max(1, Number(existing?.loginCount || 1)),
+          lastLoginAt: existing?.lastLoginAt || nowIso,
+          lastSeenAt: nowIso,
+          sessionActive: true,
+          createdAt: existing?.createdAt || nowIso.slice(0, 10),
+        });
+      }
+
+      return Array.from(byEmail.values()).sort((a, b) =>
+        (a.createdAt || '').localeCompare(b.createdAt || '')
+      );
+    };
+
+    setAppUsers((prev) => (prev.length > 0 ? prev.filter((u) => !isLegacyUnclaimedDemoUser(u)) : buildLocalSeed()));
+    setIsLoadingAppUsers(true);
+
+    // One-time cleanup of legacy orphaned demo account from Firestore when Super Admin opens app
+    if (isSuper) {
+      try {
+        if (!localStorage.getItem('NFL_LEGACY_DEMO_PURGED_V1')) {
+          localStorage.setItem('NFL_LEGACY_DEMO_PURGED_V1', '1');
+          void firestoreService.getAppUserByEmail('salah.uddin@nflbd.com').then((legacyDoc) => {
+            if (legacyDoc && isLegacyUnclaimedDemoUser(legacyDoc)) {
+              void firestoreService.deleteAppUser('salah.uddin@nflbd.com', currentUserEmail).catch(() => {});
+            }
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const SEEN_ALERTS_KEY = 'NFL_SUPER_ADMIN_SEEN_ALERTS_V1';
+    let seenMap: Record<string, string> = {};
+    try {
+      const rawSeen = localStorage.getItem(SEEN_ALERTS_KEY);
+      if (rawSeen) seenMap = JSON.parse(rawSeen) || {};
+    } catch {
+      seenMap = {};
+    }
+
+    const unsubscribe = firestoreService.subscribeAppUsers(
+      (users) => {
+        const cleanUsers = users.filter((u) => !isLegacyUnclaimedDemoUser(u));
+        setAppUsers(cleanUsers);
+        setIsLoadingAppUsers(false);
+        try {
+          localStorage.setItem(CACHED_APP_USERS_KEY, JSON.stringify(cleanUsers));
+        } catch {
+          // ignore cache write issues
+        }
+
+        if (!isSuper) {
+          setPendingAdminRequests([]);
+          return;
+        }
+
+        const pendingList = cleanUsers.filter(
+          (u) =>
+            normalizeEmail(u.email) !== SUPER_ADMIN_EMAIL &&
+            u.adminRequestStatus === 'pending'
+        );
+        setPendingAdminRequests(pendingList);
+
+        let seenChanged = false;
+        cleanUsers.forEach((u) => {
+          const email = normalizeEmail(u.email);
+          if (!email || email === SUPER_ADMIN_EMAIL) return;
+          const isAdminRelevant =
+            u.adminRequestStatus === 'pending' ||
+            (u.role === 'Admin' && Boolean(u.lastAdminAlertAt));
+          if (!isAdminRelevant) return;
+
+          const alertStamp = u.lastAdminAlertAt || u.lastLoginAt || u.createdAt;
+          if (!alertStamp) return;
+          if (seenMap[email] === alertStamp) return;
+
+          seenMap[email] = alertStamp;
+          seenChanged = true;
+
+          if (u.adminRequestStatus === 'pending') {
+            addNotification(
+              'warning',
+              `Admin Request: ${u.name} (${u.email}) requested Admin access (${u.deviceInfo || u.platform || 'Web'}). Open Settings → Section 7 to Approve.`
+            );
+          } else {
+            addNotification(
+              'info',
+              `Admin Sign-In: ${u.name} (${u.email}) logged in as Admin (${u.deviceInfo || u.platform || 'Web'}).`
+            );
+          }
+        });
+
+        if (seenChanged) {
+          try {
+            localStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify(seenMap));
+          } catch {
+            // ignore
+          }
+        }
+      },
+      (err) => {
+        console.warn('Firestore user directory listener note:', err);
+        setIsLoadingAppUsers(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [isAuthenticated, currentUserEmail, accountRole, currentUserRole]);
+
+  const refreshAppUsers = useCallback(async () => {
+    setIsLoadingAppUsers(true);
+    try {
+      const list = await firestoreService.fetchAppUsersFromServer();
+      const cleanList = list.filter((u) => !isLegacyUnclaimedDemoUser(u));
+      setAppUsers(cleanList);
+      try {
+        localStorage.setItem(CACHED_APP_USERS_KEY, JSON.stringify(cleanList));
+      } catch {
+        // ignore
+      }
+      addNotification('info', `Refreshed user directory (${cleanList.length} registered accounts).`);
+    } catch {
+      addNotification('warning', 'Showing cached user directory while cloud sync recovers.');
+    } finally {
+      setIsLoadingAppUsers(false);
+    }
+  }, []);
+
+  const updateRegisteredAppUserRole = useCallback(
+    async (
+      targetEmail: string,
+      nextRole: UserRole,
+      nextStatus?: 'none' | 'pending' | 'approved' | 'rejected'
+    ) => {
+      const cleanTarget = normalizeEmail(targetEmail);
+      await firestoreService.updateAppUserRole(cleanTarget, nextRole, currentUserEmail, nextStatus);
+      setAppUsers((prev) => {
+        const updated = prev.map((u) =>
+          normalizeEmail(u.email) === cleanTarget
+            ? {
+                ...u,
+                role: nextRole,
+                grantedBy: nextRole === 'Admin' ? SUPER_ADMIN_EMAIL : '',
+                adminRequestStatus:
+                  nextStatus || (nextRole === 'Admin' ? 'approved' : 'none'),
+              }
+            : u
+        );
+        try {
+          localStorage.setItem(CACHED_APP_USERS_KEY, JSON.stringify(updated));
+        } catch {
+          // ignore
+        }
+        return updated;
+      });
+    },
+    [currentUserEmail]
+  );
+
+  const removeAppUser = useCallback(
+    async (targetEmail: string) => {
+      const cleanTarget = normalizeEmail(targetEmail);
+      await firestoreService.deleteAppUser(cleanTarget, currentUserEmail);
+
+      setAppUsers((prev) => {
+        const next = prev.filter((u) => normalizeEmail(u.email) !== cleanTarget);
+        try {
+          localStorage.setItem(CACHED_APP_USERS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      setPendingAdminRequests((prev) =>
+        prev.filter((u) => normalizeEmail(u.email) !== cleanTarget)
+      );
+
+      try {
+        const rawReg = localStorage.getItem(STORAGE_USERS_KEY);
+        if (rawReg) {
+          const parsed = JSON.parse(rawReg);
+          if (Array.isArray(parsed)) {
+            const nextReg = parsed.filter((u: any) => normalizeEmail(u?.email) !== cleanTarget);
+            localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(nextReg));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [currentUserEmail]
+  );
+
   const refreshCloudData = useCallback(async () => {
     if (isSyncingData) return;
     setIsSyncingData(true);
@@ -722,32 +1242,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications([]);
   };
 
-  // Role-Based Access Control (RBAC): Viewer (Reviewer) is strictly read-only without PDF Upload or Settings access
-  const isViewer = currentUserRole === 'Viewer';
-  const canManageData = !isViewer;
-  const canUpload = !isViewer;
-  const canManageSettings = currentUserRole === 'Admin' || currentUserRole === 'QMS Manager';
-  const canSwitchRole =
-    currentUserEmail.toLowerCase().trim() === 'quality.engineer.bd@gmail.com' ||
-    accountRole === 'Admin';
+  // Role-Based Access Control (RBAC):
+  // Only Super Admin (quality.engineer.bd@gmail.com) and explicitly Admin-granted emails can upload & manage settings.
+  // All shared-link visitors remain strictly Viewer (Read-Only).
+  const isSuperAdmin = normalizeEmail(currentUserEmail) === SUPER_ADMIN_EMAIL;
+  const canManageData = currentUserRole === 'Admin';
+  const canUpload = currentUserRole === 'Admin';
+  const canManageSettings = currentUserRole === 'Admin';
+  const canSwitchRole = isSuperAdmin;
 
   const guardedSetActiveTab = useCallback(
     (tab: string) => {
-      if (currentUserRole === 'Viewer' && (tab === 'upload' || tab === 'settings')) {
+      if (tab === 'upload' && !canUpload) {
+        setActiveTab('dashboard');
+        return;
+      }
+      if (tab === 'settings' && !canManageSettings) {
         setActiveTab('dashboard');
         return;
       }
       setActiveTab(tab);
     },
-    [currentUserRole]
+    [canUpload, canManageSettings]
   );
 
-  // Redirect Viewer away from restricted routes automatically
+  // Redirect non-Admin / Viewer away from restricted routes automatically
   useEffect(() => {
-    if (currentUserRole === 'Viewer' && (activeTab === 'upload' || activeTab === 'settings')) {
+    if ((activeTab === 'upload' && !canUpload) || (activeTab === 'settings' && !canManageSettings)) {
       setActiveTab('dashboard');
     }
-  }, [currentUserRole, activeTab]);
+  }, [canUpload, canManageSettings, activeTab]);
 
   // Demo data management
   const hasDemoData = useMemo(() => {
@@ -969,6 +1493,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const removeDuplicateReports = async (): Promise<number> => {
+    if (!canManageData) {
+      addNotification('error', 'Permission denied: Only Admin can remove duplicate records.');
+      return 0;
+    }
     const dupIds = findDuplicateReportIds(reports);
     if (dupIds.length === 0) return 0;
     const dupSet = new Set(dupIds);
@@ -1167,10 +1695,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clearNotifications,
       pendingCapaDefect,
       setPendingCapaDefect,
+      isSuperAdmin,
       canManageData,
       canUpload,
       canManageSettings,
       canSwitchRole,
+      pendingAdminRequests,
+      pendingAdminRequestCount: pendingAdminRequests.length,
+      appUsers,
+      isLoadingAppUsers,
+      refreshAppUsers,
+      updateRegisteredAppUserRole,
+      removeAppUser,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -1197,6 +1733,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       kpiMetrics,
       notifications,
       pendingCapaDefect,
+      pendingAdminRequests,
+      appUsers,
+      isLoadingAppUsers,
+      refreshAppUsers,
+      updateRegisteredAppUserRole,
+      removeAppUser,
     ]
   );
 

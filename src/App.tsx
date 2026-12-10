@@ -57,7 +57,7 @@ const ViewLoadingFallback: React.FC = () => (
 );
 
 const MainLayout: React.FC = () => {
-  const { activeTab, isAuthenticated, canUpload, currentUserRole } = useApp();
+  const { activeTab, isAuthenticated, canUpload, canManageSettings } = useApp();
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -67,8 +67,9 @@ const MainLayout: React.FC = () => {
     return <LoginPortalView />;
   }
 
-  const isRestrictedForViewer =
-    currentUserRole === 'Viewer' && (activeTab === 'upload' || activeTab === 'settings');
+  const isRestrictedRoute =
+    (activeTab === 'upload' && !canUpload) ||
+    (activeTab === 'settings' && !canManageSettings);
 
   return (
     <div className="flex h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-sans antialiased overflow-hidden transition-colors">
@@ -87,9 +88,9 @@ const MainLayout: React.FC = () => {
         <DemoBanner />
 
         {/* Scrollable Viewport */}
-        <main className="flex-1 min-h-0 overflow-y-auto bg-slate-50/70 dark:bg-slate-950/80 focus:outline-none">
+        <main className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain bg-slate-50/70 dark:bg-slate-950/80 focus:outline-none">
           <Suspense fallback={<ViewLoadingFallback />}>
-            {(activeTab === 'dashboard' || isRestrictedForViewer) && <DashboardView />}
+            {(activeTab === 'dashboard' || isRestrictedRoute) && <DashboardView />}
             {activeTab === 'inspection_summary' && <InspectionSummaryView />}
             {activeTab === 'upload' && canUpload && <UploadView />}
             {activeTab === 'database' && <DatabaseView />}
@@ -99,7 +100,7 @@ const MainLayout: React.FC = () => {
             {activeTab === 'capa' && <CapaView />}
             {activeTab === 'monitoring' && <MonitoringView />}
             {activeTab === 'reports' && <ReportsView />}
-            {activeTab === 'settings' && currentUserRole !== 'Viewer' && <SettingsView />}
+            {activeTab === 'settings' && canManageSettings && <SettingsView />}
           </Suspense>
         </main>
 

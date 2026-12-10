@@ -77,6 +77,10 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
     canSwitchRole,
     isSyncingData,
     refreshCloudData,
+    isSuperAdmin,
+    pendingAdminRequestCount,
+    pendingAdminRequests,
+    setActiveTab,
   } = useApp();
 
   const [showNotifications, setShowNotifications] = useState(false);
@@ -468,8 +472,12 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
               aria-label="View notifications"
             >
               <Bell className="w-3.5 h-3.5" />
-              {notifications.length > 0 && (
-                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
+              {(notifications.length > 0 || (isSuperAdmin && pendingAdminRequestCount > 0)) && (
+                <span
+                  className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full animate-pulse ${
+                    isSuperAdmin && pendingAdminRequestCount > 0 ? 'bg-amber-500' : 'bg-sky-500'
+                  }`}
+                />
               )}
             </button>
 
@@ -484,6 +492,26 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
                     Clear All
                   </button>
                 </div>
+
+                {isSuperAdmin && pendingAdminRequestCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNotifications(false);
+                      setActiveTab('settings');
+                    }}
+                    className="w-full mb-2 p-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-left transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-black text-amber-800 dark:text-amber-300">
+                      <span>{pendingAdminRequestCount} Pending Admin Approval</span>
+                      <span className="underline">Review &rarr;</span>
+                    </div>
+                    <p className="text-[10px] text-amber-700 dark:text-amber-400 mt-0.5 truncate">
+                      {pendingAdminRequests.map((r) => `${r.name} (${r.email})`).join(', ')}
+                    </p>
+                  </button>
+                )}
+
                 <div className="space-y-2 max-h-60 overflow-y-auto">
                   {notifications.length === 0 ? (
                     <p className="text-xs text-slate-400 dark:text-slate-500 py-3 text-center">No new notifications</p>

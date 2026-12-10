@@ -5,7 +5,10 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  limit,
+  query,
   setDoc,
+  updateDoc,
   deleteDoc,
   onSnapshot,
 } from 'firebase/firestore';
@@ -16,11 +19,66 @@ import {
   DefectMasterItem,
   CAPARecord,
   MonitoringRecord,
+  AppUserRecord,
+  AdminRequestStatus,
+  UserRole,
 } from '../types';
 
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 import { isFreshNotice, isNoticeVersion, sanitizeHostId } from '../utils/appRelease';
+import {
+  emailToUserDocId,
+  isLegacyUnclaimedDemoUser,
+  isValidUserRole,
+  normalizeEmail,
+  resolveEffectiveAccountRole,
+  shouldNotifySuperAdminOnLogin,
+  SUPER_ADMIN_EMAIL,
+} from '../utils/authSecurity';
 export { sanitizeForFirestore };
+
+function mapAppUserDoc(raw: Partial<AppUserRecord>, docId: string, fallbackEmail: string = ''): AppUserRecord {
+  const email = normalizeEmail(raw.email || fallbackEmail);
+  const effectiveRole = resolveEffectiveAccountRole({
+    email,
+    role: raw.role,
+    grantedBy: raw.grantedBy,
+  });
+  const requestedRole: UserRole = isValidUserRole(raw.requestedRole)
+    ? raw.requestedRole
+    : effectiveRole;
+  const adminRequestStatus: AdminRequestStatus =
+    raw.adminRequestStatus === 'pending' ||
+    raw.adminRequestStatus === 'approved' ||
+    raw.adminRequestStatus === 'rejected'
+      ? raw.adminRequestStatus
+      : effectiveRole === 'Admin'
+      ? 'approved'
+      : 'none';
+
+  return {
+    id: raw.id || docId,
+    name: String(raw.name || 'QMS User').slice(0, 120),
+    email,
+    role: effectiveRole,
+    requestedRole,
+    adminRequestStatus,
+    passwordHash: raw.passwordHash,
+    requiresPasswordSetup: Boolean(raw.requiresPasswordSetup),
+    passwordSetExplicitly: Boolean(raw.passwordSetExplicitly),
+    grantedBy: raw.grantedBy,
+    platform: raw.platform,
+    deviceInfo: raw.deviceInfo,
+    appHost: raw.appHost,
+    loginCount: typeof raw.loginCount === 'number' && Number.isFinite(raw.loginCount) ? raw.loginCount : 1,
+    lastAdminAlertAt: raw.lastAdminAlertAt,
+    createdAt: String(raw.createdAt || ''),
+    lastLoginAt: String(raw.lastLoginAt || raw.createdAt || ''),
+    lastSeenAt: typeof raw.lastSeenAt === 'string' ? raw.lastSeenAt : undefined,
+    sessionActive: raw.sessionActive === false ? false : true,
+    updatedAt: raw.updatedAt,
+  };
+}
 
 export const firestoreService = {
   // --- Inspection Reports ---
@@ -377,6 +435,315 @@ export const firestoreService = {
       },
       () => {
         // Ignore transient offline/permission issues for release feed
+      }
+    );
+  },
+
+  // --- Registered App Users Directory, Usage Telemetry & Super Admin Delegation ---
+  async getAppUserByEmail(email: string): Promise<AppUserRecord | null> {
+    const normalized = normalizeEmail(email);
+    if (!normalized) return null;
+    const userDocId = emailToUserDocId(normalized);
+    const docRef = doc(db, 'app_users', userDocId);
+    try {
+      let snap;
+      try {
+        snap = await getDocFromServer(docRef);
+      } catch {
+        snap = await getDoc(docRef);
+      }
+      if (!snap.exists()) return null;
+      return mapAppUserDoc(snap.data() as Partial<AppUserRecord>, userDocId, normalized);
+    } catch {
+      return null;
+    }
+  },
+
+  async syncAppUserRecord(input: {
+    name: string;
+    email: string;
+    passwordHash?: string;
+    requiresPasswordSetup?: boolean;
+    passwordSetExplicitly?: boolean;
+    platform?: string;
+    deviceInfo?: string;
+    appHost?: string;
+    createdAt?: string;
+    requestedRole?: UserRole;
+    initialRole?: UserRole;
+    adminRequestStatus?: AdminRequestStatus;
+    incrementLogin?: boolean;
+    triggerAdminAlert?: boolean;
+  }): Promise<AppUserRecord | null> {
+    const normalized = normalizeEmail(input.email);
+    if (!normalized) return null;
+    const userDocId = emailToUserDocId(normalized);
+    const docRef = doc(db, 'app_users', userDocId);
+    const nowIso = new Date().toISOString().slice(0, 64);
+    const safeName = String(input.name || 'QMS User').trim().slice(0, 120) || 'QMS User';
+    const safePlatform = String(input.platform || 'Desktop').slice(0, 32);
+    const safeDeviceInfo = String(input.deviceInfo || safePlatform).slice(0, 80);
+    const safeAppHost = String(input.appHost || 'web-app').slice(0, 128);
+
+    try {
+      const snap = await getDoc(docRef);
+
+      if (!snap.exists()) {
+        const assignedRole: UserRole =
+          normalized === SUPER_ADMIN_EMAIL
+            ? 'Admin'
+            : input.initialRole === 'QMS Manager' || input.initialRole === 'QMS Executive'
+            ? input.initialRole
+            : 'Viewer';
+        const safeRequestedRole: UserRole =
+          normalized === SUPER_ADMIN_EMAIL
+            ? 'Admin'
+            : isValidUserRole(input.requestedRole)
+            ? input.requestedRole
+            : assignedRole;
+        const safeReqStatus: AdminRequestStatus =
+          normalized === SUPER_ADMIN_EMAIL
+            ? 'none'
+            : input.adminRequestStatus === 'pending' && safeRequestedRole === 'Admin'
+            ? 'pending'
+            : 'none';
+
+        const createPayload: Record<string, unknown> = {
+          id: userDocId,
+          name: safeName,
+          email: normalized,
+          role: assignedRole,
+          requestedRole: safeRequestedRole,
+          adminRequestStatus: safeReqStatus,
+          requiresPasswordSetup: Boolean(input.requiresPasswordSetup),
+          passwordSetExplicitly: Boolean(input.passwordSetExplicitly),
+          platform: safePlatform,
+          deviceInfo: safeDeviceInfo,
+          appHost: safeAppHost,
+          loginCount: 1,
+          createdAt: String(input.createdAt || nowIso).slice(0, 64),
+          lastLoginAt: nowIso,
+          lastSeenAt: nowIso,
+          sessionActive: true,
+          updatedAt: nowIso,
+        };
+        if (input.passwordHash) {
+          createPayload.passwordHash = String(input.passwordHash).slice(0, 256);
+        }
+        if (input.triggerAdminAlert && normalized !== SUPER_ADMIN_EMAIL) {
+          createPayload.lastAdminAlertAt = nowIso;
+        }
+        await setDoc(docRef, createPayload);
+        return mapAppUserDoc(createPayload as Partial<AppUserRecord>, userDocId, normalized);
+      }
+
+      const existing = snap.data() as Partial<AppUserRecord>;
+      const nextCount = input.incrementLogin
+        ? Math.min(1_000_000, Math.max(1, Number(existing.loginCount || 0) + 1))
+        : Math.max(1, Number(existing.loginCount || 1));
+
+      const updatePayload: Record<string, unknown> = {
+        name: existing.name || safeName,
+        lastLoginAt: nowIso,
+        lastSeenAt: nowIso,
+        sessionActive: true,
+        platform: safePlatform,
+        deviceInfo: safeDeviceInfo,
+        appHost: safeAppHost,
+        loginCount: nextCount,
+        updatedAt: nowIso,
+      };
+      if (input.passwordHash && (!existing.passwordHash || input.passwordSetExplicitly)) {
+        updatePayload.passwordHash = String(input.passwordHash).slice(0, 256);
+        updatePayload.requiresPasswordSetup = Boolean(input.requiresPasswordSetup);
+        updatePayload.passwordSetExplicitly = Boolean(input.passwordSetExplicitly);
+      }
+
+      const existingRole = resolveEffectiveAccountRole({
+        email: existing.email || normalized,
+        role: existing.role,
+        grantedBy: existing.grantedBy,
+      });
+
+      if (
+        input.triggerAdminAlert &&
+        shouldNotifySuperAdminOnLogin({
+          email: normalized,
+          role: existingRole,
+          requestedRole: existing.requestedRole,
+          adminRequestStatus: existing.adminRequestStatus,
+        })
+      ) {
+        updatePayload.lastAdminAlertAt = nowIso;
+      }
+
+      await updateDoc(docRef, updatePayload);
+      return mapAppUserDoc({ ...existing, ...updatePayload } as Partial<AppUserRecord>, userDocId, normalized);
+    } catch (err) {
+      console.warn('Firestore app_users sync note:', err);
+      return null;
+    }
+  },
+
+  async syncSessionHeartbeat(email: string): Promise<void> {
+    const normalized = normalizeEmail(email);
+    if (!normalized) return;
+    const userDocId = emailToUserDocId(normalized);
+    const nowIso = new Date().toISOString().slice(0, 64);
+    try {
+      await updateDoc(doc(db, 'app_users', userDocId), {
+        lastSeenAt: nowIso,
+        sessionActive: true,
+        updatedAt: nowIso,
+      });
+    } catch {
+      // Ignore transient offline or deleted-doc heartbeat errors
+    }
+  },
+
+  async markUserSessionOffline(email: string): Promise<void> {
+    const normalized = normalizeEmail(email);
+    if (!normalized) return;
+    const userDocId = emailToUserDocId(normalized);
+    const nowIso = new Date().toISOString().slice(0, 64);
+    try {
+      await updateDoc(doc(db, 'app_users', userDocId), {
+        sessionActive: false,
+        lastSeenAt: nowIso,
+        updatedAt: nowIso,
+      });
+    } catch {
+      // Ignore if offline or already deleted
+    }
+  },
+
+  async updateAppUserRole(
+    targetEmail: string,
+    nextRole: UserRole,
+    actorEmail: string,
+    nextStatus?: AdminRequestStatus
+  ): Promise<void> {
+    const cleanActor = normalizeEmail(actorEmail);
+    const cleanTarget = normalizeEmail(targetEmail);
+    if (cleanActor !== SUPER_ADMIN_EMAIL) {
+      throw new Error('Only Super Admin can change user access roles.');
+    }
+    if (!cleanTarget || cleanTarget === SUPER_ADMIN_EMAIL) {
+      throw new Error('Super Admin role cannot be modified.');
+    }
+    const userDocId = emailToUserDocId(cleanTarget);
+    const docRef = doc(db, 'app_users', userDocId);
+    const nowIso = new Date().toISOString().slice(0, 64);
+    const resolvedStatus: AdminRequestStatus =
+      nextRole === 'Admin'
+        ? 'approved'
+        : nextStatus === 'rejected'
+        ? 'rejected'
+        : 'none';
+    try {
+      await updateDoc(docRef, {
+        role: nextRole,
+        grantedBy: nextRole === 'Admin' ? SUPER_ADMIN_EMAIL : '',
+        adminRequestStatus: resolvedStatus,
+        updatedAt: nowIso,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `app_users/${userDocId}`);
+    }
+  },
+
+  async deleteAppUser(targetEmail: string, actorEmail: string): Promise<void> {
+    const cleanActor = normalizeEmail(actorEmail);
+    const cleanTarget = normalizeEmail(targetEmail);
+    if (cleanActor !== SUPER_ADMIN_EMAIL) {
+      throw new Error('Only Super Admin can delete user accounts.');
+    }
+    if (!cleanTarget || cleanTarget === SUPER_ADMIN_EMAIL) {
+      throw new Error('Primary Super Admin account cannot be deleted.');
+    }
+    const userDocId = emailToUserDocId(cleanTarget);
+    try {
+      await deleteDoc(doc(db, 'app_users', userDocId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `app_users/${userDocId}`);
+    }
+  },
+
+  async fetchAppUsersFromServer(): Promise<AppUserRecord[]> {
+    const path = 'app_users';
+    try {
+      const q = query(collection(db, path), limit(500));
+      let snap;
+      try {
+        snap = await getDocsFromServer(q);
+      } catch {
+        snap = await getDocs(q);
+      }
+      const list: AppUserRecord[] = [];
+      snap.forEach((d) => {
+        const raw = d.data() as Partial<AppUserRecord>;
+        if (!raw.email) return;
+        const mapped = mapAppUserDoc(raw, d.id);
+        if (isLegacyUnclaimedDemoUser(mapped)) return;
+        list.push(mapped);
+      });
+      list.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+      return list;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+      return [];
+    }
+  },
+
+  subscribeAppUsers(
+    onUpdate: (users: AppUserRecord[]) => void,
+    onError?: (err: unknown) => void
+  ): () => void {
+    const path = 'app_users';
+    const q = query(collection(db, path), limit(500));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list: AppUserRecord[] = [];
+        snap.forEach((d) => {
+          const raw = d.data() as Partial<AppUserRecord>;
+          if (!raw.email) return;
+          const mapped = mapAppUserDoc(raw, d.id);
+          if (isLegacyUnclaimedDemoUser(mapped)) return;
+          list.push(mapped);
+        });
+        list.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+        onUpdate(list);
+      },
+      (err) => {
+        if (onError) {
+          onError(err);
+        } else {
+          console.warn('Firestore app_users listener note:', err);
+        }
+      }
+    );
+  },
+
+  subscribeAppUserByEmail(
+    email: string,
+    onUpdate: (user: AppUserRecord | null) => void
+  ): () => void {
+    const normalized = normalizeEmail(email);
+    if (!normalized) return () => {};
+    const userDocId = emailToUserDocId(normalized);
+    const docRef = doc(db, 'app_users', userDocId);
+    return onSnapshot(
+      docRef,
+      (snap) => {
+        if (!snap.exists()) {
+          onUpdate(null);
+          return;
+        }
+        onUpdate(mapAppUserDoc(snap.data() as Partial<AppUserRecord>, userDocId, normalized));
+      },
+      () => {
+        // Ignore transient offline listener issues
       }
     );
   },

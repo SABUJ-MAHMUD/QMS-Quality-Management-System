@@ -178,16 +178,53 @@ export interface AppSettings {
   oqlDecimals: number;
 }
 
+export type AdminRequestStatus = 'none' | 'pending' | 'approved' | 'rejected';
+
 export interface RegisteredUser {
   id: string;
   name: string;
   email: string;
   role: UserRole;
+  requestedRole?: UserRole;
+  adminRequestStatus?: AdminRequestStatus;
   passwordHash?: string;
   requiresPasswordSetup?: boolean;
   passwordSetExplicitly?: boolean;
+  grantedBy?: string;
+  platform?: string;
+  deviceInfo?: string;
+  appHost?: string;
+  loginCount?: number;
+  lastLoginAt?: string;
+  lastSeenAt?: string;
+  sessionActive?: boolean;
+  updatedAt?: string;
+  rememberTokenHash?: string;
   /** @deprecated Legacy plaintext field migrated on load and never persisted */
   password?: string;
   isVerified: boolean;
   createdAt: string;
+}
+
+export interface AppUserRecord {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  requestedRole?: UserRole;
+  adminRequestStatus?: AdminRequestStatus;
+  passwordHash?: string;
+  requiresPasswordSetup: boolean;
+  passwordSetExplicitly: boolean;
+  grantedBy?: string;
+  platform?: string;
+  deviceInfo?: string;
+  appHost?: string;
+  loginCount?: number;
+  lastAdminAlertAt?: string;
+  createdAt: string;
+  lastLoginAt: string;
+  lastSeenAt?: string;
+  sessionActive?: boolean;
+  updatedAt?: string;
 }

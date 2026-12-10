@@ -1,17 +1,34 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
-import { RegisteredUser } from '../../types';
+import { RegisteredUser, UserRole } from '../../types';
 import {
   createDefaultUnclaimedUsers,
+  detectAppHost,
+  detectDeviceInfo,
+  detectUserPlatform,
+  generateRememberToken,
   hashPassword,
+  hashRememberToken,
   migrateLegacyRegisteredUsers,
   MIN_PASSWORD_LENGTH,
   normalizeEmail,
-  resolveSelfRegisteredRole,
+  resolveEffectiveAccountRole,
+  resolveRegistrationAssignment,
+  shouldNotifySuperAdminOnLogin,
   SUPER_ADMIN_EMAIL,
   validatePasswordStrength,
   verifyPasswordHash,
+  verifyRememberToken,
 } from '../../utils/authSecurity';
+import {
+  clearExplicitLogout,
+  clearRememberedLogin,
+  loadRememberedEmail,
+  loadSavedDeviceToken,
+  persistRememberedLogin,
+  STORAGE_USERS_KEY,
+} from '../../utils/rememberSession';
+import { firestoreService } from '../../services/firestoreService';
 import {
   User,
   Lock,
@@ -29,57 +46,6 @@ import {
   LogIn,
   Check,
 } from 'lucide-react';
-
-const STORAGE_USERS_KEY = 'NFL_QMS_REGISTERED_USERS';
-const LEGACY_SAVED_CREDENTIALS_KEY = 'NFL_OQL_SAVED_CREDENTIALS_V1';
-const SAVED_USER_ID_KEY = 'NFL_OQL_SAVED_USER_ID_V2';
-
-function loadRememberedEmail(): string {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return '';
-    // Purge any legacy obfuscated plaintext password entry immediately
-    if (window.localStorage.getItem(LEGACY_SAVED_CREDENTIALS_KEY)) {
-      try {
-        const raw = window.localStorage.getItem(LEGACY_SAVED_CREDENTIALS_KEY);
-        if (raw) {
-          const decoded = JSON.parse(decodeURIComponent(atob(raw)));
-          if (decoded && typeof decoded.email === 'string' && decoded.email.trim()) {
-            window.localStorage.setItem(SAVED_USER_ID_KEY, decoded.email.trim());
-          }
-        }
-      } catch {
-        // ignore malformed legacy value
-      }
-      window.localStorage.removeItem(LEGACY_SAVED_CREDENTIALS_KEY);
-    }
-    return window.localStorage.getItem(SAVED_USER_ID_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-function persistRememberedEmail(email: string): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.removeItem(LEGACY_SAVED_CREDENTIALS_KEY);
-    const trimmed = email.trim();
-    if (trimmed) {
-      window.localStorage.setItem(SAVED_USER_ID_KEY, trimmed);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function clearRememberedEmail(): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.removeItem(LEGACY_SAVED_CREDENTIALS_KEY);
-    window.localStorage.removeItem(SAVED_USER_ID_KEY);
-  } catch {
-    // ignore
-  }
-}
 
 function loadInitialUsersSync(): RegisteredUser[] {
   const defaults = createDefaultUnclaimedUsers();
@@ -112,8 +78,8 @@ export const LoginPortalView: React.FC = () => {
   // Login Form States (never stores plaintext password in localStorage)
   const [loginEmail, setLoginEmail] = useState(() => initialEmail);
   const [loginPassword, setLoginPassword] = useState('');
-  const [rememberUserId, setRememberUserId] = useState<boolean>(() => Boolean(initialEmail));
-  const [hasSavedUserId, setHasSavedUserId] = useState<boolean>(() => Boolean(initialEmail));
+  const [rememberCredentials, setRememberCredentials] = useState<boolean>(() => Boolean(initialEmail));
+  const [hasSavedLogin, setHasSavedLogin] = useState<boolean>(() => Boolean(initialEmail));
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [isSubmittingLogin, setIsSubmittingLogin] = useState(false);
@@ -126,16 +92,27 @@ export const LoginPortalView: React.FC = () => {
   const [claimError, setClaimError] = useState('');
   const [isClaiming, setIsClaiming] = useState(false);
 
-  // Register Form States (strictly least-privilege Viewer role)
+  // Register Form States (supports all 4 roles; Admin requests notify Super Admin & await approval)
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [regRole, setRegRole] = useState<UserRole>('Viewer');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regError, setRegError] = useState('');
   const [isRegistering, setIsRegistering] = useState(false);
 
   const [registeredUsers, setRegisteredUsers] = useState<RegisteredUser[]>(loadInitialUsersSync);
+
+  // Determine whether the current email already has a verified saved device token on this browser
+  const savedDeviceToken = useMemo(() => loadSavedDeviceToken(loginEmail), [loginEmail, registeredUsers]);
+  const hasActiveSavedPassword = useMemo(() => {
+    if (!rememberCredentials || !savedDeviceToken) return false;
+    const normalized = normalizeEmail(loginEmail);
+    const localUser = registeredUsers.find((u) => normalizeEmail(u.email) === normalized);
+    if (!localUser || localUser.requiresPasswordSetup || !localUser.passwordHash) return false;
+    return verifyRememberToken(savedDeviceToken, localUser.rememberTokenHash);
+  }, [rememberCredentials, savedDeviceToken, loginEmail, registeredUsers]);
 
   // One-time transparent migration: hash any legacy plaintext password stored in localStorage
   useEffect(() => {
@@ -182,12 +159,62 @@ export const LoginPortalView: React.FC = () => {
     try {
       // Ensure any legacy plaintext user records are converted before checking
       const { migrated, changed } = await migrateLegacyRegisteredUsers(registeredUsers);
-      const activeUsers = changed ? migrated : registeredUsers;
+      let activeUsers = changed ? migrated : registeredUsers;
       if (changed) {
         persistUsers(activeUsers);
       }
 
-      const foundUser = activeUsers.find((u) => normalizeEmail(u.email) === trimmedEmail);
+      // Sync latest role & profile from Firestore (handles cross-device accounts & live Admin grants)
+      const remoteUser = await firestoreService.getAppUserByEmail(trimmedEmail);
+      let foundUser = activeUsers.find((u) => normalizeEmail(u.email) === trimmedEmail);
+
+      if (remoteUser) {
+        const mergedRole = resolveEffectiveAccountRole(remoteUser);
+        if (!foundUser) {
+          foundUser = {
+            id: remoteUser.id,
+            name: remoteUser.name,
+            email: remoteUser.email,
+            role: mergedRole,
+            requestedRole: remoteUser.requestedRole,
+            adminRequestStatus: remoteUser.adminRequestStatus,
+            passwordHash: remoteUser.passwordHash,
+            requiresPasswordSetup: remoteUser.requiresPasswordSetup,
+            passwordSetExplicitly: remoteUser.passwordSetExplicitly,
+            grantedBy: remoteUser.grantedBy,
+            platform: remoteUser.platform,
+            deviceInfo: remoteUser.deviceInfo,
+            appHost: remoteUser.appHost,
+            loginCount: remoteUser.loginCount,
+            lastLoginAt: remoteUser.lastLoginAt,
+            isVerified: true,
+            createdAt: remoteUser.createdAt,
+          };
+          activeUsers = [...activeUsers, foundUser];
+        } else {
+          foundUser = {
+            ...foundUser,
+            name: remoteUser.name || foundUser.name,
+            role: mergedRole,
+            requestedRole: remoteUser.requestedRole || foundUser.requestedRole,
+            adminRequestStatus: remoteUser.adminRequestStatus || foundUser.adminRequestStatus,
+            grantedBy: remoteUser.grantedBy,
+            passwordHash: foundUser.passwordHash || remoteUser.passwordHash,
+            requiresPasswordSetup:
+              foundUser.passwordSetExplicitly || remoteUser.passwordSetExplicitly
+                ? false
+                : foundUser.requiresPasswordSetup ?? remoteUser.requiresPasswordSetup,
+            passwordSetExplicitly: Boolean(
+              foundUser.passwordSetExplicitly || remoteUser.passwordSetExplicitly
+            ),
+          };
+          activeUsers = activeUsers.map((u) =>
+            normalizeEmail(u.email) === trimmedEmail ? foundUser! : u
+          );
+        }
+        persistUsers(activeUsers);
+      }
+
       if (!foundUser) {
         setLoginError(
           'Invalid email or password. If you are a new user, please click "Register (New Account)".'
@@ -205,32 +232,95 @@ export const LoginPortalView: React.FC = () => {
         return;
       }
 
-      if (!loginPassword) {
+      let isValid = false;
+      if (loginPassword.length > 0) {
+        isValid = await verifyPasswordHash(loginPassword, foundUser.passwordHash);
+        if (!isValid && loginPassword.trim() !== loginPassword) {
+          isValid = await verifyPasswordHash(loginPassword.trim(), foundUser.passwordHash);
+        }
+      } else if (rememberCredentials && savedDeviceToken) {
+        isValid = verifyRememberToken(savedDeviceToken, foundUser.rememberTokenHash);
+      } else {
         setLoginError('Please enter your password.');
         return;
       }
 
-      let isValid = await verifyPasswordHash(loginPassword, foundUser.passwordHash);
-      if (!isValid && loginPassword.trim() !== loginPassword) {
-        isValid = await verifyPasswordHash(loginPassword.trim(), foundUser.passwordHash);
-      }
       if (!isValid) {
         setLoginError('Invalid email or password. Please verify your credentials and try again.');
         return;
       }
 
-      if (rememberUserId) {
-        persistRememberedEmail(foundUser.email);
-        setHasSavedUserId(true);
+      clearExplicitLogout();
+      const platform = detectUserPlatform();
+      const deviceInfo = detectDeviceInfo();
+      const appHost = detectAppHost();
+      const nowIso = new Date().toISOString();
+
+      let nextRememberTokenHash = foundUser.rememberTokenHash;
+      if (rememberCredentials) {
+        const activeToken =
+          savedDeviceToken && verifyRememberToken(savedDeviceToken, foundUser.rememberTokenHash)
+            ? savedDeviceToken
+            : generateRememberToken();
+        nextRememberTokenHash = hashRememberToken(activeToken);
+        persistRememberedLogin(foundUser.email, activeToken);
+        setHasSavedLogin(true);
       } else {
-        clearRememberedEmail();
-        setHasSavedUserId(false);
+        nextRememberTokenHash = undefined;
+        clearRememberedLogin();
+        setHasSavedLogin(false);
       }
 
-      login('dashboard', {
+      const finalRole = resolveEffectiveAccountRole(foundUser);
+      const notifySuperAdmin = shouldNotifySuperAdminOnLogin({
         email: foundUser.email,
-        name: foundUser.name,
-        role: foundUser.role,
+        role: finalRole,
+        requestedRole: foundUser.requestedRole,
+        adminRequestStatus: foundUser.adminRequestStatus,
+      });
+
+      const updatedUser: RegisteredUser = {
+        ...foundUser,
+        role: finalRole,
+        platform,
+        deviceInfo,
+        appHost,
+        loginCount: Number(foundUser.loginCount || 0) + 1,
+        lastLoginAt: nowIso,
+        rememberTokenHash: nextRememberTokenHash,
+      };
+      persistUsers(
+        activeUsers.map((u) => (normalizeEmail(u.email) === trimmedEmail ? updatedUser : u))
+      );
+
+      try {
+        window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', trimmedEmail);
+      } catch {
+        // ignore
+      }
+
+      // Sync user presence, usage telemetry & Admin login alerts (only for Admin sign-ins)
+      void firestoreService.syncAppUserRecord({
+        name: updatedUser.name,
+        email: updatedUser.email,
+        passwordHash: updatedUser.passwordHash,
+        requiresPasswordSetup: false,
+        passwordSetExplicitly: true,
+        platform,
+        deviceInfo,
+        appHost,
+        createdAt: updatedUser.createdAt,
+        requestedRole: updatedUser.requestedRole || finalRole,
+        initialRole: finalRole,
+        adminRequestStatus: updatedUser.adminRequestStatus,
+        incrementLogin: true,
+        triggerAdminAlert: notifySuperAdmin,
+      });
+
+      login('dashboard', {
+        email: updatedUser.email,
+        name: updatedUser.name,
+        role: finalRole,
       });
     } finally {
       setIsSubmittingLogin(false);
@@ -261,11 +351,36 @@ export const LoginPortalView: React.FC = () => {
     setIsClaiming(true);
     try {
       const passwordHash = await hashPassword(claimPassword);
+      const platform = detectUserPlatform();
+      const deviceInfo = detectDeviceInfo();
+      const appHost = detectAppHost();
+      const nowIso = new Date().toISOString();
+      clearExplicitLogout();
+
+      let rememberTokenHash: string | undefined;
+      if (rememberCredentials) {
+        const token = generateRememberToken();
+        rememberTokenHash = hashRememberToken(token);
+        persistRememberedLogin(claimTargetUser.email, token);
+        setHasSavedLogin(true);
+      } else {
+        clearRememberedLogin();
+        setHasSavedLogin(false);
+      }
+
+      const finalRole = resolveEffectiveAccountRole(claimTargetUser);
       const updatedUser: RegisteredUser = {
         ...claimTargetUser,
+        role: finalRole,
         passwordHash,
         requiresPasswordSetup: false,
         passwordSetExplicitly: true,
+        platform,
+        deviceInfo,
+        appHost,
+        loginCount: 1,
+        lastLoginAt: nowIso,
+        rememberTokenHash,
         password: undefined,
         isVerified: true,
       };
@@ -276,22 +391,47 @@ export const LoginPortalView: React.FC = () => {
       );
       persistUsers(updatedUsers);
 
-      if (rememberUserId) {
-        persistRememberedEmail(updatedUser.email);
-        setHasSavedUserId(true);
+      try {
+        window.sessionStorage?.setItem(
+          'gqa_oql_presence_synced_v1',
+          normalizeEmail(updatedUser.email)
+        );
+      } catch {
+        // ignore
       }
+
+      void firestoreService.syncAppUserRecord({
+        name: updatedUser.name,
+        email: updatedUser.email,
+        passwordHash,
+        requiresPasswordSetup: false,
+        passwordSetExplicitly: true,
+        platform,
+        deviceInfo,
+        appHost,
+        createdAt: updatedUser.createdAt,
+        initialRole: finalRole,
+        requestedRole: updatedUser.requestedRole || finalRole,
+        incrementLogin: true,
+        triggerAdminAlert: shouldNotifySuperAdminOnLogin({
+          email: updatedUser.email,
+          role: finalRole,
+          requestedRole: updatedUser.requestedRole,
+          adminRequestStatus: updatedUser.adminRequestStatus,
+        }),
+      });
 
       login('dashboard', {
         email: updatedUser.email,
         name: updatedUser.name,
-        role: updatedUser.role,
+        role: finalRole,
       });
     } finally {
       setIsClaiming(false);
     }
   };
 
-  // 3. Register New Account (Least-Privilege Viewer Role, No Account Overwrite)
+  // 3. Register New Account (Supports all 4 Roles; Admin notifies Super Admin & awaits approval)
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegError('');
@@ -320,40 +460,80 @@ export const LoginPortalView: React.FC = () => {
       return;
     }
 
-    const exists = registeredUsers.some((u) => normalizeEmail(u.email) === trimmedEmail);
-    if (exists) {
-      setRegError('An account with this email is already registered. Please sign in instead.');
-      return;
-    }
-
     setIsRegistering(true);
     try {
+      const localExists = registeredUsers.some((u) => normalizeEmail(u.email) === trimmedEmail);
+      const remoteExists = await firestoreService.getAppUserByEmail(trimmedEmail);
+      if (localExists || remoteExists) {
+        setRegError('An account with this email is already registered. Please sign in instead.');
+        return;
+      }
+
       const passwordHash = await hashPassword(regPassword);
-      const assignedRole = resolveSelfRegisteredRole();
+      const assignment = resolveRegistrationAssignment(regRole, trimmedEmail);
+      const platform = detectUserPlatform();
+      const deviceInfo = detectDeviceInfo();
+      const appHost = detectAppHost();
+      const nowIso = new Date().toISOString();
+      clearExplicitLogout();
+
+      let rememberTokenHash: string | undefined;
+      if (rememberCredentials) {
+        const token = generateRememberToken();
+        rememberTokenHash = hashRememberToken(token);
+        persistRememberedLogin(trimmedEmail, token);
+        setHasSavedLogin(true);
+      }
 
       const newUser: RegisteredUser = {
         id: `usr-${Date.now()}`,
         name: trimmedName,
         email: trimmedEmail,
-        role: assignedRole,
+        role: assignment.effectiveRole,
+        requestedRole: assignment.requestedRole,
+        adminRequestStatus: assignment.adminRequestStatus,
         passwordHash,
         requiresPasswordSetup: false,
         passwordSetExplicitly: true,
+        platform,
+        deviceInfo,
+        appHost,
+        loginCount: 1,
+        lastLoginAt: nowIso,
+        rememberTokenHash,
         isVerified: true,
-        createdAt: new Date().toISOString().split('T')[0],
+        createdAt: nowIso,
       };
 
       persistUsers([...registeredUsers, newUser]);
 
-      if (rememberUserId) {
-        persistRememberedEmail(newUser.email);
-        setHasSavedUserId(true);
+      try {
+        window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', trimmedEmail);
+      } catch {
+        // ignore
       }
+
+      await firestoreService.syncAppUserRecord({
+        name: newUser.name,
+        email: newUser.email,
+        passwordHash,
+        requiresPasswordSetup: false,
+        passwordSetExplicitly: true,
+        platform,
+        deviceInfo,
+        appHost,
+        createdAt: nowIso,
+        requestedRole: assignment.requestedRole,
+        initialRole: assignment.effectiveRole,
+        adminRequestStatus: assignment.adminRequestStatus,
+        incrementLogin: false,
+        triggerAdminAlert: assignment.requiresSuperAdminNotification,
+      });
 
       login('dashboard', {
         email: newUser.email,
         name: newUser.name,
-        role: newUser.role,
+        role: assignment.effectiveRole,
       });
     } finally {
       setIsRegistering(false);
@@ -361,7 +541,7 @@ export const LoginPortalView: React.FC = () => {
   };
 
   return (
-    <div className="relative min-h-screen w-full bg-[#07182e] text-white flex flex-col justify-between overflow-hidden font-sans select-none">
+    <div className="relative min-h-screen w-full bg-[#07182e] text-white flex flex-col justify-between overflow-x-hidden font-sans select-none">
       {/* Background Graphic Elements */}
       <div className="absolute inset-0 pointer-events-none z-0">
         <div
@@ -541,9 +721,13 @@ export const LoginPortalView: React.FC = () => {
                         type={showLoginPassword ? 'text' : 'password'}
                         value={loginPassword}
                         onChange={(e) => setLoginPassword(e.target.value)}
-                        required
+                        required={!hasActiveSavedPassword}
                         autoComplete="current-password"
-                        placeholder="Enter your password"
+                        placeholder={
+                          hasActiveSavedPassword
+                            ? '••••••••  (Saved password active)'
+                            : 'Enter your password'
+                        }
                         className="w-full pl-10 pr-10 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition-all placeholder:text-slate-400"
                       />
                       <button
@@ -555,39 +739,45 @@ export const LoginPortalView: React.FC = () => {
                         {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
                     </div>
+                    {hasActiveSavedPassword && loginPassword.length === 0 && (
+                      <p className="text-[10px] text-emerald-700 font-semibold mt-1 flex items-center gap-1">
+                        <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                        <span>Saved credentials ready — click Sign In directly without re-entering.</span>
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <label className="inline-flex items-center gap-2 text-slate-700 font-semibold cursor-pointer select-none">
                       <input
                         type="checkbox"
-                        checked={rememberUserId}
+                        checked={rememberCredentials}
                         onChange={(e) => {
                           const checked = e.target.checked;
-                          setRememberUserId(checked);
+                          setRememberCredentials(checked);
                           if (!checked) {
-                            clearRememberedEmail();
-                            setHasSavedUserId(false);
+                            clearRememberedLogin();
+                            setHasSavedLogin(false);
                           }
                         }}
                         className="w-3.5 h-3.5 rounded border-slate-300 accent-emerald-600 cursor-pointer"
                       />
-                      <span>Remember User ID</span>
+                      <span>Remember User ID &amp; Password</span>
                     </label>
 
-                    {hasSavedUserId && (
+                    {(hasSavedLogin || hasActiveSavedPassword) && (
                       <button
                         type="button"
                         onClick={() => {
-                          clearRememberedEmail();
-                          setHasSavedUserId(false);
-                          setRememberUserId(false);
+                          clearRememberedLogin();
+                          setHasSavedLogin(false);
+                          setRememberCredentials(false);
                           setLoginEmail('');
                           setLoginPassword('');
                         }}
-                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer shrink-0"
                       >
-                        Clear Saved ID
+                        Clear Saved Login
                       </button>
                     )}
                   </div>
@@ -778,9 +968,34 @@ export const LoginPortalView: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-700">Assigned Role:</span>
-                    <span className="font-bold text-sky-700">Viewer (Read-Only Reports)</span>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="register-role-select"
+                      className="block text-[10px] font-bold text-slate-700 uppercase tracking-wider"
+                    >
+                      ASSIGNED ROLE *
+                    </label>
+                    <select
+                      id="register-role-select"
+                      value={regRole}
+                      onChange={(e) => setRegRole(e.target.value as UserRole)}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:border-emerald-600 cursor-pointer"
+                    >
+                      <option value="Viewer">Viewer (Read-Only Reports &amp; Dashboards)</option>
+                      <option value="QMS Executive">QMS Executive (Classifications &amp; Analytics)</option>
+                      <option value="QMS Manager">QMS Manager (CAPA, Monitoring &amp; Review)</option>
+                      <option value="Admin">Admin (PDF Upload &amp; Edit — Requires Super Admin Approval)</option>
+                    </select>
+                    {regRole === 'Admin' ? (
+                      <p className="text-[10.5px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 font-semibold leading-snug">
+                        Admin selection sends an instant approval notification to Super Admin (
+                        <span className="font-mono">{SUPER_ADMIN_EMAIL}</span>). Until approved, you start in Viewer mode.
+                      </p>
+                    ) : (
+                      <p className="text-[10.5px] text-slate-500 px-0.5 leading-snug">
+                        Immediate review access ({regRole}). No Super Admin approval notification needed.
+                      </p>
+                    )}
                   </div>
 
                   {regError && (
@@ -843,7 +1058,7 @@ export const LoginPortalView: React.FC = () => {
               {/* Session Footer */}
               <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500 font-medium pt-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                <span>Encrypted Password Verification &bull; Auto-Locks on Close</span>
+                <span>Encrypted Password Verification &bull; Protected Session</span>
               </div>
             </div>
           </div>
