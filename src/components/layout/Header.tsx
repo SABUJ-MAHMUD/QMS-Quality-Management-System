@@ -236,7 +236,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
                 </span>
               </div>
               <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-                <p className="text-[9.5px] font-medium text-slate-500 dark:text-slate-400 leading-none truncate">
+                <p className="text-[9.5px] font-medium text-slate-500 dark:text-slate-400 leading-[1.25] truncate">
                   OQL: Analysis
                 </p>
                 <div className="h-0.5 w-3 bg-lime-500 rounded-full shrink-0" />
@@ -544,10 +544,10 @@ export const Header: React.FC<HeaderProps> = React.memo(({ onToggleSidebar, isSi
               className="h-7 flex items-center gap-1.5 px-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-sky-300 dark:hover:border-slate-600 hover:bg-sky-50/50 dark:hover:bg-slate-800 transition-all text-left cursor-pointer"
             >
               <div className="text-right leading-none">
-                <div className="text-[10px] font-bold text-slate-800 dark:text-slate-200 leading-tight truncate max-w-[68px] @[1240px]:max-w-[96px]">
+                <div className="text-[10px] font-bold text-slate-800 dark:text-slate-200 leading-tight truncate max-w-[132px] @[1200px]:max-w-[152px]">
                   {currentUserName?.trim() || (currentUserEmail ? currentUserEmail.split('@')[0] : 'User')}
                 </div>
-                <div className="text-[9px] font-semibold text-emerald-600 dark:text-emerald-400 leading-tight truncate max-w-[68px] @[1240px]:max-w-[96px]">
+                <div className="text-[9px] font-semibold text-emerald-600 dark:text-emerald-400 leading-tight truncate max-w-[132px] @[1200px]:max-w-[152px]">
                   {currentUserRole}
                 </div>
               </div>

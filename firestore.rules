@@ -121,6 +121,15 @@ service cloud.firestore {
               incoming().adminRequestStatus in ['none', 'pending'] ||
               (('adminRequestStatus' in resource.data) && incoming().adminRequestStatus == resource.data.adminRequestStatus)
             ) &&
+            (
+              resource.data.passwordSetExplicitly == false ||
+              !('passwordHash' in resource.data) ||
+              (
+                (!('passwordHash' in incoming()) || incoming().passwordHash == resource.data.passwordHash) &&
+                incoming().requiresPasswordSetup == resource.data.requiresPasswordSetup &&
+                incoming().passwordSetExplicitly == true
+              )
+            ) &&
             incoming().diff(resource.data).affectedKeys().hasOnly(['name', 'passwordHash', 'requiresPasswordSetup', 'passwordSetExplicitly', 'lastLoginAt', 'lastSeenAt', 'sessionActive', 'platform', 'deviceInfo', 'appHost', 'loginCount', 'requestedRole', 'adminRequestStatus', 'lastAdminAlertAt', 'updatedAt'])
           ) ||
           (

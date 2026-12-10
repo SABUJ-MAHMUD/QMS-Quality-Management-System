@@ -200,6 +200,7 @@ export interface RegisteredUser {
   sessionActive?: boolean;
   updatedAt?: string;
   rememberTokenHash?: string;
+  syncedToCloud?: boolean;
   /** @deprecated Legacy plaintext field migrated on load and never persisted */
   password?: string;
   isVerified: boolean;

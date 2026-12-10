@@ -61,12 +61,12 @@ export const PWAUpdateToast: React.FC = () => {
       if (registration) {
         registration.update().catch(() => {});
         const intervalId = setInterval(() => {
-          registration.update().catch((err) => console.warn('Periodic SW update check failed:', err));
-        }, 20 * 1000);
+          registration.update().catch(() => {});
+        }, 60 * 1000);
 
         const handleVisibilityChange = () => {
           if (document.visibilityState === 'visible') {
-            registration.update().catch((err) => console.warn('Visibility SW update check failed:', err));
+            registration.update().catch(() => {});
           }
         };
         document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -74,8 +74,8 @@ export const PWAUpdateToast: React.FC = () => {
       }
       void swUrl;
     },
-    onRegisterError(error) {
-      console.warn('OQL Service Worker Registration Warning:', error);
+    onRegisterError() {
+      // Non-fatal in preview or restricted iframe contexts
     },
   });
 

@@ -171,7 +171,96 @@ function excludeAiStudioAssetsPlugin(): Plugin {
   };
 }
 
+/**
+ * When HMR is disabled (AI Studio reverse-proxied preview), Vite still injects /@vite/client
+ * which opens a WebSocket that fails behind HTTPS proxies (causing console WebSocket errors).
+ * Serve a clean zero-WebSocket shim that preserves CSS updateStyle/removeStyle & import.meta.hot no-ops.
+ */
+function noHmrClientShimPlugin(): Plugin {
+  const clientShimCode = `
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    sheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+}
+export function updateStyle(id, content) {
+  if (typeof document === 'undefined' || linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (typeof document === 'undefined') return;
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]').forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    decline: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const parsed = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (parsed.search ? '&' + parsed.search.slice(1) : '') + (parsed.hash || '');
+}
+export class ErrorOverlay {
+  constructor() {}
+}
+`;
+  const clientPath = `${BASE_PATH}@vite/client`;
+  return {
+    name: 'qms-no-hmr-client-shim',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const reqPath = (req.url || '').split('?')[0];
+        if (reqPath === clientPath || reqPath === '/@vite/client') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.end(clientShimCode);
+          return;
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig(() => {
+  const enableHmr = process.env.ENABLE_HMR === 'true';
   return {
     base: BASE_PATH,
     define: {
@@ -181,6 +270,7 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      ...(!enableHmr ? [noHmrClientShimPlugin()] : []),
       versionManifestPlugin(appBuildId, appBuiltAt),
       cssCompatDownlevelPlugin(),
       jsCompatDownlevelPlugin(),
@@ -333,7 +423,8 @@ export default defineConfig(() => {
       include: ['react', 'react-dom'],
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      ws: process.env.ENABLE_HMR === 'true' ? {} : false,
+      hmr: process.env.ENABLE_HMR === 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

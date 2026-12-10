@@ -9,11 +9,13 @@ import {
   generateRememberToken,
   hashPassword,
   hashRememberToken,
+  mergeRemotePasswordHash,
   migrateLegacyRegisteredUsers,
   MIN_PASSWORD_LENGTH,
   normalizeEmail,
   resolveEffectiveAccountRole,
   resolveRegistrationAssignment,
+  shouldBlockDeletedLocalAccount,
   shouldNotifySuperAdminOnLogin,
   SUPER_ADMIN_EMAIL,
   validatePasswordStrength,
@@ -164,11 +166,32 @@ export const LoginPortalView: React.FC = () => {
         persistUsers(activeUsers);
       }
 
-      // Sync latest role & profile from Firestore (handles cross-device accounts & live Admin grants)
-      const remoteUser = await firestoreService.getAppUserByEmail(trimmedEmail);
+      // Sync latest role & profile from Firestore (handles cross-device accounts, live Admin grants & removals)
+      const remoteResult = await firestoreService.getAppUserStatusByEmail(trimmedEmail);
       let foundUser = activeUsers.find((u) => normalizeEmail(u.email) === trimmedEmail);
 
-      if (remoteUser) {
+      if (
+        foundUser &&
+        shouldBlockDeletedLocalAccount({
+          email: trimmedEmail,
+          remoteStatus: remoteResult.status,
+          localUserSyncedToCloud: foundUser.syncedToCloud,
+        })
+      ) {
+        const pruned = activeUsers.filter((u) => normalizeEmail(u.email) !== trimmedEmail);
+        persistUsers(pruned);
+        if (normalizeEmail(loadRememberedEmail()) === trimmedEmail) {
+          clearRememberedLogin();
+          setHasSavedLogin(false);
+        }
+        setLoginError(
+          'This account was removed by Super Admin. Please register again or contact Super Admin.'
+        );
+        return;
+      }
+
+      if (remoteResult.status === 'found') {
+        const remoteUser = remoteResult.user;
         const mergedRole = resolveEffectiveAccountRole(remoteUser);
         if (!foundUser) {
           foundUser = {
@@ -187,11 +210,18 @@ export const LoginPortalView: React.FC = () => {
             appHost: remoteUser.appHost,
             loginCount: remoteUser.loginCount,
             lastLoginAt: remoteUser.lastLoginAt,
+            syncedToCloud: true,
             isVerified: true,
             createdAt: remoteUser.createdAt,
           };
           activeUsers = [...activeUsers, foundUser];
         } else {
+          const mergedPasswordHash = mergeRemotePasswordHash({
+            localHash: foundUser.passwordHash,
+            localSyncedToCloud: foundUser.syncedToCloud,
+            remoteHash: remoteUser.passwordHash,
+            remotePasswordSetExplicitly: remoteUser.passwordSetExplicitly,
+          });
           foundUser = {
             ...foundUser,
             name: remoteUser.name || foundUser.name,
@@ -199,7 +229,7 @@ export const LoginPortalView: React.FC = () => {
             requestedRole: remoteUser.requestedRole || foundUser.requestedRole,
             adminRequestStatus: remoteUser.adminRequestStatus || foundUser.adminRequestStatus,
             grantedBy: remoteUser.grantedBy,
-            passwordHash: foundUser.passwordHash || remoteUser.passwordHash,
+            passwordHash: mergedPasswordHash,
             requiresPasswordSetup:
               foundUser.passwordSetExplicitly || remoteUser.passwordSetExplicitly
                 ? false
@@ -207,6 +237,7 @@ export const LoginPortalView: React.FC = () => {
             passwordSetExplicitly: Boolean(
               foundUser.passwordSetExplicitly || remoteUser.passwordSetExplicitly
             ),
+            syncedToCloud: true,
           };
           activeUsers = activeUsers.map((u) =>
             normalizeEmail(u.email) === trimmedEmail ? foundUser! : u
@@ -288,10 +319,12 @@ export const LoginPortalView: React.FC = () => {
         loginCount: Number(foundUser.loginCount || 0) + 1,
         lastLoginAt: nowIso,
         rememberTokenHash: nextRememberTokenHash,
+        syncedToCloud: foundUser.syncedToCloud || remoteResult.status === 'found',
       };
-      persistUsers(
-        activeUsers.map((u) => (normalizeEmail(u.email) === trimmedEmail ? updatedUser : u))
+      const nextUsersList = activeUsers.map((u) =>
+        normalizeEmail(u.email) === trimmedEmail ? updatedUser : u
       );
+      persistUsers(nextUsersList);
 
       try {
         window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', trimmedEmail);
@@ -300,22 +333,43 @@ export const LoginPortalView: React.FC = () => {
       }
 
       // Sync user presence, usage telemetry & Admin login alerts (only for Admin sign-ins)
-      void firestoreService.syncAppUserRecord({
-        name: updatedUser.name,
-        email: updatedUser.email,
-        passwordHash: updatedUser.passwordHash,
-        requiresPasswordSetup: false,
-        passwordSetExplicitly: true,
-        platform,
-        deviceInfo,
-        appHost,
-        createdAt: updatedUser.createdAt,
-        requestedRole: updatedUser.requestedRole || finalRole,
-        initialRole: finalRole,
-        adminRequestStatus: updatedUser.adminRequestStatus,
-        incrementLogin: true,
-        triggerAdminAlert: notifySuperAdmin,
-      });
+      void firestoreService
+        .syncAppUserRecord({
+          name: updatedUser.name,
+          email: updatedUser.email,
+          passwordHash: updatedUser.passwordHash,
+          requiresPasswordSetup: false,
+          passwordSetExplicitly: true,
+          platform,
+          deviceInfo,
+          appHost,
+          createdAt: updatedUser.createdAt,
+          requestedRole: updatedUser.requestedRole || finalRole,
+          initialRole: finalRole,
+          adminRequestStatus: updatedUser.adminRequestStatus,
+          incrementLogin: true,
+          triggerAdminAlert: notifySuperAdmin,
+        })
+        .then((synced) => {
+          if (!synced) return;
+          try {
+            const raw = localStorage.getItem(STORAGE_USERS_KEY);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              localStorage.setItem(
+                STORAGE_USERS_KEY,
+                JSON.stringify(
+                  parsed.map((u: RegisteredUser) =>
+                    normalizeEmail(u?.email) === trimmedEmail ? { ...u, syncedToCloud: true } : u
+                  )
+                )
+              );
+            }
+          } catch {
+            // ignore
+          }
+        });
 
       login('dashboard', {
         email: updatedUser.email,
@@ -400,26 +454,49 @@ export const LoginPortalView: React.FC = () => {
         // ignore
       }
 
-      void firestoreService.syncAppUserRecord({
-        name: updatedUser.name,
-        email: updatedUser.email,
-        passwordHash,
-        requiresPasswordSetup: false,
-        passwordSetExplicitly: true,
-        platform,
-        deviceInfo,
-        appHost,
-        createdAt: updatedUser.createdAt,
-        initialRole: finalRole,
-        requestedRole: updatedUser.requestedRole || finalRole,
-        incrementLogin: true,
-        triggerAdminAlert: shouldNotifySuperAdminOnLogin({
+      void firestoreService
+        .syncAppUserRecord({
+          name: updatedUser.name,
           email: updatedUser.email,
-          role: finalRole,
-          requestedRole: updatedUser.requestedRole,
-          adminRequestStatus: updatedUser.adminRequestStatus,
-        }),
-      });
+          passwordHash,
+          requiresPasswordSetup: false,
+          passwordSetExplicitly: true,
+          platform,
+          deviceInfo,
+          appHost,
+          createdAt: updatedUser.createdAt,
+          initialRole: finalRole,
+          requestedRole: updatedUser.requestedRole || finalRole,
+          incrementLogin: true,
+          triggerAdminAlert: shouldNotifySuperAdminOnLogin({
+            email: updatedUser.email,
+            role: finalRole,
+            requestedRole: updatedUser.requestedRole,
+            adminRequestStatus: updatedUser.adminRequestStatus,
+          }),
+        })
+        .then((synced) => {
+          if (!synced) return;
+          try {
+            const raw = localStorage.getItem(STORAGE_USERS_KEY);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              localStorage.setItem(
+                STORAGE_USERS_KEY,
+                JSON.stringify(
+                  parsed.map((u: RegisteredUser) =>
+                    normalizeEmail(u?.email) === normalizeEmail(updatedUser.email)
+                      ? { ...u, syncedToCloud: true }
+                      : u
+                  )
+                )
+              );
+            }
+          } catch {
+            // ignore
+          }
+        });
 
       login('dashboard', {
         email: updatedUser.email,
@@ -462,9 +539,24 @@ export const LoginPortalView: React.FC = () => {
 
     setIsRegistering(true);
     try {
-      const localExists = registeredUsers.some((u) => normalizeEmail(u.email) === trimmedEmail);
-      const remoteExists = await firestoreService.getAppUserByEmail(trimmedEmail);
-      if (localExists || remoteExists) {
+      const localRecord = registeredUsers.find((u) => normalizeEmail(u.email) === trimmedEmail);
+      const remoteResult = await firestoreService.getAppUserStatusByEmail(trimmedEmail);
+      if (remoteResult.status === 'found') {
+        setRegError('An account with this email is already registered. Please sign in instead.');
+        return;
+      }
+      // If user was deleted by Super Admin from Firestore, allow re-registering fresh by clearing stale local entry
+      const baseUsers =
+        localRecord &&
+        shouldBlockDeletedLocalAccount({
+          email: trimmedEmail,
+          remoteStatus: remoteResult.status,
+          localUserSyncedToCloud: localRecord.syncedToCloud,
+        })
+          ? registeredUsers.filter((u) => normalizeEmail(u.email) !== trimmedEmail)
+          : registeredUsers;
+
+      if (baseUsers.some((u) => normalizeEmail(u.email) === trimmedEmail)) {
         setRegError('An account with this email is already registered. Please sign in instead.');
         return;
       }
@@ -505,7 +597,7 @@ export const LoginPortalView: React.FC = () => {
         createdAt: nowIso,
       };
 
-      persistUsers([...registeredUsers, newUser]);
+      persistUsers([...baseUsers, newUser]);
 
       try {
         window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', trimmedEmail);
@@ -513,7 +605,7 @@ export const LoginPortalView: React.FC = () => {
         // ignore
       }
 
-      await firestoreService.syncAppUserRecord({
+      const syncedRecord = await firestoreService.syncAppUserRecord({
         name: newUser.name,
         email: newUser.email,
         passwordHash,
@@ -530,9 +622,15 @@ export const LoginPortalView: React.FC = () => {
         triggerAdminAlert: assignment.requiresSuperAdminNotification,
       });
 
+      const finalizedNewUser: RegisteredUser = {
+        ...newUser,
+        syncedToCloud: Boolean(syncedRecord),
+      };
+      persistUsers([...baseUsers, finalizedNewUser]);
+
       login('dashboard', {
-        email: newUser.email,
-        name: newUser.name,
+        email: finalizedNewUser.email,
+        name: finalizedNewUser.name,
         role: assignment.effectiveRole,
       });
     } finally {

@@ -143,10 +143,6 @@ export async function testConnection(): Promise<boolean> {
     return true;
   } catch (error) {
     if (isOfflineFirestoreError(error)) {
-      console.warn(
-        'Firebase connection check warning:',
-        error instanceof Error ? error.message : String(error)
-      );
       return false;
     }
     return true;

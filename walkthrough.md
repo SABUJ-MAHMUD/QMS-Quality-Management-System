@@ -1,126 +1,91 @@
 # Security Summary
 
-**Reviewed Files**: 22
-**Issues Resolved**: 8
+**Reviewed Files**: 26
+**Issues Resolved**: 11
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Admin Login Bypass | `src/components/auth/LoginPortalView.tsx` | 148 | Entering the admin email signed in directly without verifying any password, and a client-side OTP mode displayed the login code on screen with an Auto-Fill button. | High | Fixed | Removed the admin password bypass and client-side login OTP bypass; all sign-ins now require salted password hash verification (with a one-time password claim flow for unclaimed accounts). |
-| Hardcoded & Plaintext Credentials | `src/components/auth/LoginPortalView.tsx` & `src/utils/authSecurity.ts` | 191 | Default passwords were embedded in client source code, user passwords were saved in plaintext in `localStorage`, and "Remember Credentials" stored reversible Base64 passwords. | High | Fixed | Removed all hardcoded default passwords, implemented salted PBKDF2 (`SHA-256`, 100,000 iterations) hashing in `src/utils/authSecurity.ts`, auto-migrated any legacy plaintext entries on load, and restricted "Remember User ID" to storing email only. |
-| Self-Registration Privilege Escalation & Overwrite | `src/components/auth/LoginPortalView.tsx` | 283 | Any visitor could select `Admin` or `QMS Manager` during registration and overwrite the pre-seeded Admin email. | High | Fixed | Removed the privileged role dropdown from self-registration so new accounts receive least-privilege `Viewer` access only, and blocked duplicate registration over any existing account including Admin. |
-| Default Role & Unchecked Destructive Actions | `src/context/AppContext.tsx` | 303 | Unauthenticated fallback role defaulted to `Admin`, and `clearAllData` / `updateSettings` did not verify role permissions inside the context methods. | Medium | Fixed | Changed default fallback roles to `Viewer`, persisted active session role inside `sessionStorage`, and enforced `canManageSettings` inside `clearAllData` and `updateSettings`. |
+| Deleted Account Re-Login & Resurrection | `src/components/auth/LoginPortalView.tsx`, `src/context/AppContext.tsx`, `src/services/firestoreService.ts` | 170 | After Super Admin removed a user, stale browser storage let that deleted user sign back in and silently re-created their removed cloud account on session restore. | High | Fixed | Added server-verified `getAppUserStatusByEmail` and `shouldBlockDeletedLocalAccount` in `src/utils/authSecurity.ts`; synced accounts confirmed missing on the server are blocked from sign-in and auto-restore (while keeping Super Admin and offline/quota fallbacks working). |
+| Claimed Password Hash Overwrite in Cloud Rules | `firestore.rules` | 124 | Cloud database update rules allowed subsequent unauthenticated updates on `/app_users/{userId}` to modify `passwordHash` or `requiresPasswordSetup` even after an account was claimed. | High | Fixed & Deployed | Locked `passwordHash`, `requiresPasswordSetup`, and `passwordSetExplicitly` once `passwordSetExplicitly == true` in `firestore.rules` (deployed live) and prevented `syncAppUserRecord` from resending hashes for already-claimed accounts. |
+| Directory Password Hash Caching | `src/services/firestoreService.ts`, `src/context/AppContext.tsx` | 1055 | User directory subscriptions fetched `passwordHash` fields into React state and persisted them into `localStorage` (`NFL_QMS_CACHED_APP_USERS_V1`). | Medium | Fixed | Added `includePasswordHash = false` projection on directory list reads and `stripSensitiveUserFields()` before storing directory caches in `localStorage`. |
+| Admin Login Bypass | `src/components/auth/LoginPortalView.tsx` | — | Entering the admin email previously signed in directly without verifying any password, and a client-side OTP mode displayed the login code on screen with an Auto-Fill button. | High | Fixed | Removed the admin password bypass and client-side login OTP bypass; all sign-ins now require salted password hash verification (with a one-time password claim flow for unclaimed accounts). |
+| Hardcoded & Plaintext Credentials | `src/components/auth/LoginPortalView.tsx` & `src/utils/authSecurity.ts` | 385 | Default passwords were embedded in client source code, user passwords were saved in plaintext in `localStorage`, and "Remember Credentials" stored reversible Base64 passwords. | High | Fixed | Removed all hardcoded default passwords, implemented salted PBKDF2 (`SHA-256`, 100,000 iterations) hashing in `src/utils/authSecurity.ts`, auto-migrated any legacy plaintext entries on load, and used opaque remember tokens (`rememberSession.ts`). |
+| Self-Registration Privilege Escalation & Overwrite | `src/components/auth/LoginPortalView.tsx` | 501 | Visitors could potentially overwrite pre-seeded accounts or escalate to `Admin` without Super Admin delegation. | High | Fixed | Public self-registration rejects duplicates (including Super Admin) and routes `Admin` requests as pending `Viewer` accounts until approved by `quality.engineer.bd@gmail.com`. |
+| Default Role & Unchecked Destructive Actions | `src/context/AppContext.tsx` | 367 | Unauthenticated fallback role defaulted to `Admin`, and `clearAllData` / `updateSettings` did not verify role permissions inside the context methods. | Medium | Fixed | Changed default fallback roles to `Viewer`, persisted active session role inside `sessionStorage`, and enforced `canManageSettings` inside `clearAllData` and `updateSettings`. |
 | Unsanitized HTML in Print Export | `src/utils/exportUtils.ts` & `src/components/reports/ReportsView.tsx` | 177 | `printQualityReport` injected unescaped title and report table HTML into `window.open` / `document.write`, allowing malicious PDF/form fields to run scripts. | High | Fixed | Added `escapeHtml` and `sanitizeReportHtml` in `src/utils/exportSecurity.ts`, escaped every report cell in `ReportsView.tsx`, and switched printing to a hidden `iframe` using `srcdoc` with zero inline scripts. |
-| Spreadsheet Formula Injection | `src/utils/exportUtils.ts` & `src/utils/exportSecurity.ts` | 53 | Raw text values starting with `=`, `+`, `-`, `@`, or tab/newline characters were written directly into `.xlsx` cells. | Medium | Fixed | Added `sanitizeSpreadsheetCell` to prefix formula-trigger characters with a single quote so spreadsheet apps treat exported cells strictly as text, and sanitized filenames via `sanitizeExportFilename`. |
-| Boot Fallback DOM Injection & Native Confirm | `index.html` & `src/components/settings/SettingsView.tsx` | 293 | `showBootFallback` wrote error strings via `root.innerHTML` with an inline `onclick` attribute, and `SettingsView.tsx` used `window.confirm`. | Low | Fixed | Rebuilt `showBootFallback` using `document.createElement`, `textContent`, and `addEventListener`, and replaced `window.confirm` with an in-app confirmation dialog. |
-| Outdated & Unused Dependencies | `package.json` | 14 | Direct package `xlsx@0.18.5` had known prototype pollution and regex DoS advisories, and unused template packages (`@google/genai`, `express`, `dotenv`) remained installed. | Medium | Fixed | Removed unused backend/AI template dependencies and replaced `xlsx` with `write-excel-file@4.1.9` in `src/utils/exportUtils.ts`. |
+| Spreadsheet Formula Injection | `src/utils/exportUtils.ts` & `src/utils/exportSecurity.ts` | 49 | Raw text values starting with `=`, `+`, `-`, `@`, or tab/newline characters were written directly into `.xlsx` cells. | Medium | Fixed | Added `sanitizeSpreadsheetCell` to prefix formula-trigger characters with a single quote so spreadsheet apps treat exported cells strictly as text, and sanitized filenames via `sanitizeExportFilename`. |
+| Boot Fallback DOM Injection & Console Warning Spam | `index.html`, `src/context/AppContext.tsx`, `src/components/common/PWAUpdateToast.tsx`, `src/lib/firebase.ts` | — | Boot fallback wrote raw error strings via `innerHTML`, and duplicate Firestore listener/SW update warnings triggered repeated preview warnings. | Low | Fixed | Rebuilt `showBootFallback` using safe DOM text methods (`textContent`) and consolidated cloud listener/offline fallbacks into a single UI notice without warning spam. |
+| Outdated & Unused Dependencies | `package.json` | — | Direct package `xlsx@0.18.5` had known prototype pollution and regex DoS advisories, and unused template packages (`@google/genai`, `express`, `dotenv`) remained installed. (Note: `bun audit` still reports 20 advisories strictly inside transitive build-time/server-only subpackages such as `firebase`'s `@grpc/grpc-js`/`websocket-driver`, `vite-plugin-pwa`'s `workbox-build`, `pptxgenjs`'s `image-size`, and `write-excel-file`'s `archiver-node`/`minimatch`, none of which execute in browser UI rendering.) | Medium | Scoped & Fixed | Removed unused packages and replaced `xlsx` with `write-excel-file@4.1.9`; documented remaining transitive build/adapter advisories as non-reachable in the browser SPA runtime. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| Password Hashing & Migration | `src/utils/authSecurity.ts` | Uses Web Crypto PBKDF2 with random 16-byte salts (plus iterated SHA-256 fallback on non-HTTPS LAN hosts) and constant-time hash comparison. |
+| Password Hashing & Cross-Device Sync | `src/utils/authSecurity.ts`, `src/components/auth/LoginPortalView.tsx` | Uses Web Crypto PBKDF2 with random 16-byte salts (plus iterated SHA-256 fallback on non-HTTPS LAN hosts), constant-time hash comparison, and `mergeRemotePasswordHash` for cross-device consistency. |
+| Deleted Account & Offline Resilience | `src/services/firestoreService.ts`, `src/context/AppContext.tsx` | `getAppUserStatusByEmail` distinguishes server-confirmed `not_found` from `unavailable` (offline/quota) so deleted accounts stay blocked without locking out offline users or Super Admin (`quality.engineer.bd@gmail.com`). |
 | Browser Security Headers | `netlify.toml` | Enforces `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and restrictive `Permissions-Policy` without blocking preview frames. |
 | Input & Export Confinement | `src/utils/exportSecurity.ts` | Escapes dynamic HTML values, strips dangerous tags/handlers/URIs, neutralizes spreadsheet formulas, and strips directory traversal characters from filenames. |
-| Firestore Document ID & Release Validation | `firestore.rules` | Validates document ID formats (`isValidId`) across collections and strictly enforces required/allowed fields and string lengths on `app_releases`. Note: workspace login operates client-side without Firebase Authentication to keep GitHub Pages and all 1,175 existing reports accessible across browsers. |
+| Firestore Document ID, Claimed Password & Release Validation | `firestore.rules` | Validates document ID formats (`isValidId`), protects `passwordHash` on claimed user accounts from overwrite, locks Super Admin account deletion, and restricts `app_releases` writes. Note: workspace login intentionally operates client-side with PBKDF2 hashes rather than requiring Firebase Auth (`request.auth != null`) so all 1,175 existing reports and GitHub Pages logins stay intact. |
 
 ---
 
 ## PoC Verification
 
-### 1. Admin Login Password & OTP Bypass Prevention
+### 1. Deleted Account Login & Resurrection Prevention
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Stale Local Cache Bypass & Deleted User Account Resurrection |
+| Impact | High |
+| Affected Files | `src/components/auth/LoginPortalView.tsx:170-191`, `src/context/AppContext.tsx:744-774`, `src/services/firestoreService.ts:448-478` |
+| Test Scenario | Super Admin deletes `removed.user@nflbd.com`; that user later attempts to sign in or reopen a remembered session in another browser |
 
+#### How It Was Fixed
+`getAppUserStatusByEmail` performs a server-confirmed read distinguishing `'not_found'` from `'unavailable'`. Both `LoginPortalView` and `AppContext`'s `runPresenceSync` invoke `shouldBlockDeletedLocalAccount`, clearing stale local entries for deleted `syncedToCloud` accounts before authentication or `syncAppUserRecord` can run, while preserving offline `'unavailable'` fallback and never blocking `quality.engineer.bd@gmail.com`.
+
+#### Conclusion
+**Fix Verified** - Removed users cannot re-enter with stale browser storage or recreate their deleted cloud profile, and verified offline/Super Admin paths remain uninterrupted.
+
+---
+
+### 2. Claimed Account Password Hash Immutability & Cache Stripping
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Password Hash Exposure in Directory Cache & Overwrite Risk in Rules |
+| Impact | High |
+| Affected Files | `firestore.rules:124-133`, `src/services/firestoreService.ts:563`, `src/context/AppContext.tsx:1053-1064` |
+| Test Scenario | Attempt to update `passwordHash` on an already claimed `app_users` document or inspect `NFL_QMS_CACHED_APP_USERS_V1` in `localStorage` |
+
+#### How It Was Fixed
+Updated live `firestore.rules` so once `passwordSetExplicitly == true && ('passwordHash' in resource.data)`, updates cannot alter `passwordHash`, `requiresPasswordSetup`, or `passwordSetExplicitly`. Directory listing methods omit `passwordHash`, and `stripSensitiveUserFields()` removes credential fields before saving directory caches to `localStorage`.
+
+#### Conclusion
+**Fix Verified** - Existing user hashes remain protected in Firestore and never leak into shared directory local caches.
+
+---
+
+### 3. Admin Login Password & OTP Bypass Prevention
 #### Summary
 | Field | Value |
 |---|---|
 | Issue Type | Missing Password Verification & Client-Exposed Login Code |
 | Impact | High |
-| Affected File | `src/components/auth/LoginPortalView.tsx:148-228` |
-| Test Scenario | Attempt sign-in as `quality.engineer.bd@gmail.com` with wrong password (`wrongpass`) or try to bypass password using an on-screen OTP |
-
-#### How It Was Fixed
-Removed the special-case auto-login branch for `quality.engineer.bd@gmail.com` and removed the client-side OTP login mode so every account must pass salted PBKDF2 verification (or complete the one-time password setup when unclaimed).
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Sign-in submission arrives at `handleLoginSubmit` (`LoginPortalView.tsx:148`) with `quality.engineer.bd@gmail.com` and `wrongpass` | Enters credential verification |
-| 2 | Reaches `verifyPasswordHash(loginPassword, foundUser.passwordHash)` (`LoginPortalView.tsx:191`) calling `verifyPasswordHash` in `src/utils/authSecurity.ts:212` | Constant-time hash mismatch returns `false` |
-| 3 | Sets error message and returns early without calling `login()` | **Access Denied** |
+| Affected File | `src/components/auth/LoginPortalView.tsx:266-282` |
+| Test Scenario | Attempt sign-in as `quality.engineer.bd@gmail.com` with wrong password (`wrongpass`) |
 
 #### Conclusion
-**Fix Verified** - Neither wrong/empty passwords nor client-displayed OTP codes can grant Admin workspace access.
+**Fix Verified** - Neither wrong/empty passwords nor legacy bypasses can grant Admin workspace access.
 
 ---
 
-### 2. Self-Registration Privilege Escalation & Admin Overwrite Prevention
-
+### 4. Printable Report Script Injection & Spreadsheet Formula Neutralization
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Client-Controlled Role Assignment & Duplicate Account Overwrite |
+| Issue Type | XSS in Report Print Output & Formula Injection in `.xlsx` Exports |
 | Impact | High |
-| Affected File | `src/components/auth/LoginPortalView.tsx:283-347` |
-| Test Scenario | Submit registration payload for `quality.engineer.bd@gmail.com` or register a new account attempting to obtain `Admin` privileges |
-
-#### How It Was Fixed
-Removed the role selection dropdown during self-registration, hardcoded new self-registered accounts to `resolveSelfRegisteredRole()` (`Viewer`), and enforced an unconditional duplicate-email check before creating any user.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Registration form submits at `handleRegisterSubmit` (`LoginPortalView.tsx:283`) | Enters validation |
-| 2 | `registeredUsers.some(...)` (`LoginPortalView.tsx:312`) checks whether the email already exists (including `quality.engineer.bd@gmail.com`) | Duplicate email rejected immediately |
-| 3 | For a new email, `resolveSelfRegisteredRole()` (`LoginPortalView.tsx:321`) assigns `'Viewer'` and hashes the password via `hashPassword()` | **Handled Safely (Viewer Only)** |
+| Affected Files | `src/utils/exportUtils.ts`, `src/utils/exportSecurity.ts`, `src/components/reports/ReportsView.tsx` |
 
 #### Conclusion
-**Fix Verified** - Self-registration can never overwrite an existing account or grant Admin/Manager privileges.
-
----
-
-### 3. Printable Report Script Injection (XSS)
-
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Unsanitized HTML Interpolation in Report Print Output |
-| Impact | High |
-| Affected File | `src/utils/exportUtils.ts:177-244`, `src/components/reports/ReportsView.tsx:73-96` |
-| Test Scenario | Inspection report containing `<img src=x onerror=alert(1)>` in `reportNumber` or `<script>alert("xss")</script>` in `contentHtml` |
-
-#### How It Was Fixed
-Escaped every dynamic report field in `ReportsView.tsx` using `escapeHtml()`, escaped the document title inside `printQualityReport()`, sanitized body HTML with `sanitizeReportHtml()`, and switched output from `window.open`/`document.write` to a hidden `iframe` using `srcdoc`.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Malicious report metadata enters `ReportsView.tsx:73` (`handlePrint`) or `printQualityReport` (`exportUtils.ts:177`) | Enters print builder |
-| 2 | `escapeHtml()` (`exportSecurity.ts:4`) converts `<`, `>`, `"`, `'` to HTML entities, and `sanitizeReportHtml()` (`exportSecurity.ts:19`) strips `<script>`, `<iframe>`, `on*=` handlers, and `javascript:` URIs | Executable tags and handlers removed |
-| 3 | Sanitized markup loads into `iframe.srcdoc` and prints cleanly | **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** - Untrusted strings from PDFs or forms render only as safe escaped text and cannot execute scripts.
-
----
-
-### 4. Spreadsheet Formula Injection & Path Traversal in Exports
-
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Unescaped Spreadsheet Formula Cells & Unsanitized Filenames |
-| Impact | Medium |
-| Affected File | `src/utils/exportUtils.ts:10-175`, `src/utils/exportSecurity.ts:49-68` |
-| Test Scenario | Export report containing `=CMD("calc")` in a defect description and filename `../../etc/passwd` |
-
-#### How It Was Fixed
-Wrapped every exported string cell with `sanitizeSpreadsheetCell()` and normalized export filenames with `sanitizeExportFilename()` before generating `.xlsx` blobs via `write-excel-file`.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Export payload reaches `strCell(...)` (`exportUtils.ts:11`) and `sanitizeExportFilename()` (`exportUtils.ts:127`) | Enters export sanitizer |
-| 2 | `sanitizeSpreadsheetCell()` (`exportSecurity.ts:49`) detects leading `[=+\-@]` or control characters and prepends `'`, while `sanitizeExportFilename()` strips path separators and `..` | Payload neutralized to literal text and safe filename |
-| 3 | Workbook downloads as a safe `.xlsx` file | **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** - Spreadsheet exports cannot trigger formula execution or directory traversal filenames.
+**Fix Verified** - Untrusted strings from PDFs or forms render as safe escaped HTML inside a sandboxed `srcdoc` iframe, and leading `[=+\-@]` spreadsheet formulas are neutralized.

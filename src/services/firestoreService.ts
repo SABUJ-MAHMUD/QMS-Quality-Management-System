@@ -37,7 +37,12 @@ import {
 } from '../utils/authSecurity';
 export { sanitizeForFirestore };
 
-function mapAppUserDoc(raw: Partial<AppUserRecord>, docId: string, fallbackEmail: string = ''): AppUserRecord {
+function mapAppUserDoc(
+  raw: Partial<AppUserRecord>,
+  docId: string,
+  fallbackEmail: string = '',
+  includePasswordHash: boolean = false
+): AppUserRecord {
   const email = normalizeEmail(raw.email || fallbackEmail);
   const effectiveRole = resolveEffectiveAccountRole({
     email,
@@ -63,7 +68,7 @@ function mapAppUserDoc(raw: Partial<AppUserRecord>, docId: string, fallbackEmail
     role: effectiveRole,
     requestedRole,
     adminRequestStatus,
-    passwordHash: raw.passwordHash,
+    ...(includePasswordHash && raw.passwordHash ? { passwordHash: raw.passwordHash } : {}),
     requiresPasswordSetup: Boolean(raw.requiresPasswordSetup),
     passwordSetExplicitly: Boolean(raw.passwordSetExplicitly),
     grantedBy: raw.grantedBy,
@@ -440,23 +445,41 @@ export const firestoreService = {
   },
 
   // --- Registered App Users Directory, Usage Telemetry & Super Admin Delegation ---
-  async getAppUserByEmail(email: string): Promise<AppUserRecord | null> {
+  async getAppUserStatusByEmail(email: string): Promise<
+    | { status: 'found'; user: AppUserRecord }
+    | { status: 'not_found' }
+    | { status: 'unavailable' }
+  > {
     const normalized = normalizeEmail(email);
-    if (!normalized) return null;
+    if (!normalized) return { status: 'not_found' };
     const userDocId = emailToUserDocId(normalized);
     const docRef = doc(db, 'app_users', userDocId);
     try {
-      let snap;
-      try {
-        snap = await getDocFromServer(docRef);
-      } catch {
-        snap = await getDoc(docRef);
-      }
-      if (!snap.exists()) return null;
-      return mapAppUserDoc(snap.data() as Partial<AppUserRecord>, userDocId, normalized);
+      const snap = await getDocFromServer(docRef);
+      if (!snap.exists()) return { status: 'not_found' };
+      return {
+        status: 'found',
+        user: mapAppUserDoc(snap.data() as Partial<AppUserRecord>, userDocId, normalized, true),
+      };
     } catch {
-      return null;
+      try {
+        const cachedSnap = await getDoc(docRef);
+        if (cachedSnap.exists()) {
+          return {
+            status: 'found',
+            user: mapAppUserDoc(cachedSnap.data() as Partial<AppUserRecord>, userDocId, normalized, true),
+          };
+        }
+      } catch {
+        // ignore cache fallback failure
+      }
+      return { status: 'unavailable' };
     }
+  },
+
+  async getAppUserByEmail(email: string): Promise<AppUserRecord | null> {
+    const result = await this.getAppUserStatusByEmail(email);
+    return result.status === 'found' ? result.user : null;
   },
 
   async syncAppUserRecord(input: {
@@ -553,7 +576,7 @@ export const firestoreService = {
         loginCount: nextCount,
         updatedAt: nowIso,
       };
-      if (input.passwordHash && (!existing.passwordHash || input.passwordSetExplicitly)) {
+      if (input.passwordHash && (!existing.passwordHash || existing.passwordSetExplicitly !== true)) {
         updatePayload.passwordHash = String(input.passwordHash).slice(0, 256);
         updatePayload.requiresPasswordSetup = Boolean(input.requiresPasswordSetup);
         updatePayload.passwordSetExplicitly = Boolean(input.passwordSetExplicitly);
@@ -578,9 +601,8 @@ export const firestoreService = {
       }
 
       await updateDoc(docRef, updatePayload);
-      return mapAppUserDoc({ ...existing, ...updatePayload } as Partial<AppUserRecord>, userDocId, normalized);
-    } catch (err) {
-      console.warn('Firestore app_users sync note:', err);
+      return mapAppUserDoc({ ...existing, ...updatePayload } as Partial<AppUserRecord>, userDocId, normalized, true);
+    } catch {
       return null;
     }
   },
@@ -718,8 +740,6 @@ export const firestoreService = {
       (err) => {
         if (onError) {
           onError(err);
-        } else {
-          console.warn('Firestore app_users listener note:', err);
         }
       }
     );

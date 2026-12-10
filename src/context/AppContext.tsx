@@ -25,7 +25,9 @@ import {
   isValidUserRole,
   normalizeEmail,
   resolveEffectiveAccountRole,
+  shouldBlockDeletedLocalAccount,
   shouldNotifySuperAdminOnLogin,
+  stripSensitiveUserFields,
   SUPER_ADMIN_EMAIL,
 } from '../utils/authSecurity';
 import {
@@ -364,18 +366,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [currentUserRole, setCurrentUserRole] = useState<UserRole>(() => {
     if (initialRememberedSession) return initialRememberedSession.role;
+    if (safeSessionGet(SESSION_AUTH_KEY) !== 'true') return 'Viewer';
     const sess = safeSessionGet(SESSION_ROLE_KEY);
-    if (isValidUserRole(sess)) return sess;
-    const saved = safeStorageGet(STORAGE_KEYS.USER_ROLE);
-    return isValidUserRole(saved) ? saved : 'Viewer';
+    return isValidUserRole(sess) ? sess : 'Viewer';
   });
 
   const [accountRole, setAccountRole] = useState<UserRole>(() => {
     if (initialRememberedSession) return initialRememberedSession.role;
+    if (safeSessionGet(SESSION_AUTH_KEY) !== 'true') return 'Viewer';
     const sess = safeSessionGet(SESSION_ACCOUNT_ROLE_KEY);
-    if (isValidUserRole(sess)) return sess;
-    const saved = safeStorageGet('NFL_QMS_ACCOUNT_ROLE');
-    return isValidUserRole(saved) ? saved : 'Viewer';
+    return isValidUserRole(sess) ? sess : 'Viewer';
   });
 
   const [currentUserEmail, setCurrentUserEmail] = useState<string>(() => {
@@ -638,17 +638,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setIsFirebaseConnected(false);
         }
 
-        // Attach real-time listeners immediately (no sequential wait behind health check)
+        let connectedNotified = false;
+        let fallbackBannerShown = false;
+        const notifyFallbackOnce = () => {
+          if (!isMounted) return;
+          setIsFirebaseConnected(false);
+          if (!fallbackBannerShown) {
+            fallbackBannerShown = true;
+            addNotification('warning', 'Cloud sync temporarily paused — displaying locally cached data.');
+          }
+        };
+
+        // Attach real-time listeners immediately; mark connected cleanly when data arrives
         unsubReports = firestoreService.subscribeReports(
           (remoteReports) => {
             if (!isMounted) return;
             setIsFirebaseConnected(true);
             setReports(remoteReports);
+            if (!connectedNotified && syncGeneration === 0) {
+              connectedNotified = true;
+              addNotification('success', 'Connected to Firebase Cloud Firestore real-time sync.');
+            }
           },
-          (err) => {
-            console.warn('Firestore reports listener note:', err);
-            if (isMounted) setIsFirebaseConnected(false);
-          }
+          () => notifyFallbackOnce()
         );
 
         unsubCapas = firestoreService.subscribeCapas(
@@ -656,7 +668,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (!isMounted) return;
             setCapas(remoteCapas);
           },
-          (err) => console.warn('Firestore capas listener note:', err)
+          () => notifyFallbackOnce()
         );
 
         unsubMonitoring = firestoreService.subscribeMonitoring(
@@ -664,25 +676,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (!isMounted) return;
             setMonitoringRecords(remoteMon);
           },
-          (err) => console.warn('Firestore monitoring listener note:', err)
+          () => notifyFallbackOnce()
         );
 
-        // Run server reachability verification in parallel
-        void testConnection().then((isHealthy) => {
-          if (!isMounted) return;
-          setIsFirebaseConnected(isHealthy);
-          if (isHealthy && syncGeneration === 0) {
-            addNotification('success', 'Connected to Firebase Cloud Firestore real-time sync.');
-          }
-        });
-      } catch (err) {
-        console.warn('Firestore initial sync note:', err);
+        // Run startup connectivity check only if real-time listener hasn't verified connectivity after 1.5s
+        const healthTimer = window.setTimeout(() => {
+          if (!isMounted || connectedNotified) return;
+          void testConnection().then((isHealthy) => {
+            if (!isMounted) return;
+            setIsFirebaseConnected(isHealthy);
+            if (isHealthy && !connectedNotified && syncGeneration === 0) {
+              connectedNotified = true;
+              addNotification('success', 'Connected to Firebase Cloud Firestore real-time sync.');
+            }
+          });
+        }, 1500);
+        return () => {
+          window.clearTimeout(healthTimer);
+        };
+      } catch {
         if (isMounted) setIsFirebaseConnected(false);
+        return undefined;
       }
     };
-    initCloudDatabase();
+    const cleanupHealthTimer = initCloudDatabase();
     return () => {
       isMounted = false;
+      cleanupHealthTimer?.();
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);
@@ -698,11 +718,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!isAuthenticated || !currentUserEmail) return;
     const cleanEmail = normalizeEmail(currentUserEmail);
 
+    let presenceCancelled = false;
+
     // 1-time per tab session presence sync so auto-restored/existing users show in Usage Directory
-    try {
-      const alreadySyncedEmail = window.sessionStorage?.getItem('gqa_oql_presence_synced_v1');
-      if (alreadySyncedEmail !== cleanEmail) {
-        window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', cleanEmail);
+    const runPresenceSync = async () => {
+      try {
+        const alreadySyncedEmail = window.sessionStorage?.getItem('gqa_oql_presence_synced_v1');
+        if (alreadySyncedEmail === cleanEmail) return;
+
         let localRecord: any = null;
         try {
           const rawLocal = localStorage.getItem(STORAGE_USERS_KEY);
@@ -716,6 +739,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           // ignore
         }
 
+        // Prevent auto-restored sessions of deleted users from resurrecting removed Firestore accounts
+        if (cleanEmail !== SUPER_ADMIN_EMAIL && localRecord?.syncedToCloud === true) {
+          const statusRes = await firestoreService.getAppUserStatusByEmail(cleanEmail);
+          if (presenceCancelled) return;
+          if (
+            shouldBlockDeletedLocalAccount({
+              email: cleanEmail,
+              remoteStatus: statusRes.status,
+              localUserSyncedToCloud: true,
+            })
+          ) {
+            clearRememberedLogin();
+            try {
+              const rawLocal = localStorage.getItem(STORAGE_USERS_KEY);
+              if (rawLocal) {
+                const parsed = JSON.parse(rawLocal);
+                if (Array.isArray(parsed)) {
+                  localStorage.setItem(
+                    STORAGE_USERS_KEY,
+                    JSON.stringify(parsed.filter((u: any) => normalizeEmail(u?.email) !== cleanEmail))
+                  );
+                }
+              }
+            } catch {
+              // ignore
+            }
+            logout();
+            addNotification('warning', 'Your account access was removed by Super Admin.');
+            return;
+          }
+        }
+
+        if (presenceCancelled) return;
+        window.sessionStorage?.setItem('gqa_oql_presence_synced_v1', cleanEmail);
+
         const effectiveRoleForAlert = resolveEffectiveAccountRole({
           email: cleanEmail,
           role: localRecord?.role || accountRole,
@@ -728,7 +786,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           adminRequestStatus: localRecord?.adminRequestStatus,
         });
 
-        void firestoreService.syncAppUserRecord({
+        const synced = await firestoreService.syncAppUserRecord({
           name: localRecord?.name || currentUserName || 'QMS User',
           email: cleanEmail,
           passwordHash: localRecord?.passwordHash,
@@ -744,10 +802,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           incrementLogin: true,
           triggerAdminAlert: triggerAlert,
         });
+        if (synced && !presenceCancelled) {
+          try {
+            const rawLocal = localStorage.getItem(STORAGE_USERS_KEY);
+            if (rawLocal) {
+              const parsed = JSON.parse(rawLocal);
+              if (Array.isArray(parsed)) {
+                localStorage.setItem(
+                  STORAGE_USERS_KEY,
+                  JSON.stringify(
+                    parsed.map((u: any) =>
+                      normalizeEmail(u?.email) === cleanEmail ? { ...u, syncedToCloud: true } : u
+                    )
+                  )
+                );
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore sessionStorage / network constraints
       }
-    } catch {
-      // ignore sessionStorage constraints
-    }
+    };
+
+    void runPresenceSync();
 
     let hadRemoteDoc = false;
     const unsubscribe = firestoreService.subscribeAppUserByEmail(cleanEmail, (remoteUser) => {
@@ -836,6 +916,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     return () => {
+      presenceCancelled = true;
       unsubscribe();
       window.clearInterval(heartbeatTimer);
       if (typeof document !== 'undefined') {
@@ -969,7 +1050,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const unsubscribe = firestoreService.subscribeAppUsers(
       (users) => {
-        const cleanUsers = users.filter((u) => !isLegacyUnclaimedDemoUser(u));
+        const cleanUsers = users
+          .filter((u) => !isLegacyUnclaimedDemoUser(u))
+          .map((u) => stripSensitiveUserFields(u));
         setAppUsers(cleanUsers);
         setIsLoadingAppUsers(false);
         try {
@@ -1027,8 +1110,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
       },
-      (err) => {
-        console.warn('Firestore user directory listener note:', err);
+      () => {
         setIsLoadingAppUsers(false);
       }
     );
@@ -1040,7 +1122,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setIsLoadingAppUsers(true);
     try {
       const list = await firestoreService.fetchAppUsersFromServer();
-      const cleanList = list.filter((u) => !isLegacyUnclaimedDemoUser(u));
+      const cleanList = list
+        .filter((u) => !isLegacyUnclaimedDemoUser(u))
+        .map((u) => stripSensitiveUserFields(u));
       setAppUsers(cleanList);
       try {
         localStorage.setItem(CACHED_APP_USERS_KEY, JSON.stringify(cleanList));

@@ -162,6 +162,42 @@ export function isUserOnlineNow(
   return nowMs - parsedMs >= -60_000 && nowMs - parsedMs <= ONLINE_PRESENCE_WINDOW_MS;
 }
 
+export function shouldBlockDeletedLocalAccount(input: {
+  email: string;
+  remoteStatus: 'found' | 'not_found' | 'unavailable';
+  localUserSyncedToCloud?: boolean;
+}): boolean {
+  const email = normalizeEmail(input.email);
+  if (!email || email === SUPER_ADMIN_EMAIL) return false;
+  return input.remoteStatus === 'not_found' && input.localUserSyncedToCloud === true;
+}
+
+export function mergeRemotePasswordHash(input: {
+  localHash?: string;
+  localSyncedToCloud?: boolean;
+  remoteHash?: string;
+  remotePasswordSetExplicitly?: boolean;
+}): string | undefined {
+  if (
+    input.remotePasswordSetExplicitly &&
+    input.remoteHash &&
+    (input.localSyncedToCloud || !input.localHash)
+  ) {
+    return input.remoteHash;
+  }
+  return input.localHash || input.remoteHash;
+}
+
+export function stripSensitiveUserFields<
+  T extends { passwordHash?: string; rememberTokenHash?: string; password?: string },
+>(user: T): Omit<T, 'passwordHash' | 'rememberTokenHash' | 'password'> {
+  const copy = { ...user };
+  delete copy.passwordHash;
+  delete copy.rememberTokenHash;
+  delete copy.password;
+  return copy;
+}
+
 export function validatePasswordStrength(password: string): string | null {
   const trimmed = String(password || '');
   if (trimmed.length < MIN_PASSWORD_LENGTH) {

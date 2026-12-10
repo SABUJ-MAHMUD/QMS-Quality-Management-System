@@ -12,11 +12,14 @@ import {
   isLegacyUnclaimedDemoUser,
   isUserOnlineNow,
   isValidUserRole,
+  mergeRemotePasswordHash,
   migrateLegacyRegisteredUsers,
   resolveEffectiveAccountRole,
   resolveRegistrationAssignment,
   resolveSelfRegisteredRole,
+  shouldBlockDeletedLocalAccount,
   shouldNotifySuperAdminOnLogin,
+  stripSensitiveUserFields,
   SUPER_ADMIN_EMAIL,
   validatePasswordStrength,
   verifyPasswordHash,
@@ -445,4 +448,122 @@ test('sanitizeExportFilename strips path traversal and unsafe characters', () =>
   assert.equal(sanitizeExportFilename('../../etc/passwd'), 'passwd');
   assert.equal(sanitizeExportFilename('Garment QMS<Report>.xlsx'), 'Garment_QMS_Report_.xlsx');
   assert.equal(sanitizeExportFilename('', 'Default.xlsx'), 'Default.xlsx');
+});
+
+test('shouldBlockDeletedLocalAccount blocks only synced non-Super-Admin users confirmed missing from server', () => {
+  // Deleted synced user must be blocked so stale local cache cannot log back in or resurrect the record
+  assert.equal(
+    shouldBlockDeletedLocalAccount({
+      email: 'removed.user@nflbd.com',
+      remoteStatus: 'not_found',
+      localUserSyncedToCloud: true,
+    }),
+    true
+  );
+
+  // Super Admin must NEVER be locked out even if remote record was missing or unreachable
+  assert.equal(
+    shouldBlockDeletedLocalAccount({
+      email: SUPER_ADMIN_EMAIL,
+      remoteStatus: 'not_found',
+      localUserSyncedToCloud: true,
+    }),
+    false
+  );
+
+  // Offline / quota-unavailable errors must NEVER falsely block cached local logins
+  assert.equal(
+    shouldBlockDeletedLocalAccount({
+      email: 'offline.user@nflbd.com',
+      remoteStatus: 'unavailable',
+      localUserSyncedToCloud: true,
+    }),
+    false
+  );
+
+  // Legacy unsynced local-only accounts without syncedToCloud can still sign in and sync
+  assert.equal(
+    shouldBlockDeletedLocalAccount({
+      email: 'legacy.local@nflbd.com',
+      remoteStatus: 'not_found',
+      localUserSyncedToCloud: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldBlockDeletedLocalAccount({
+      email: 'legacy.local@nflbd.com',
+      remoteStatus: 'not_found',
+    }),
+    false
+  );
+});
+
+test('mergeRemotePasswordHash keeps cross-device password hashes synchronized without losing unsynced local claims', () => {
+  // Cloud-synced user receives updated explicit remote hash (cross-device sync)
+  assert.equal(
+    mergeRemotePasswordHash({
+      localHash: 'local_old_hash',
+      localSyncedToCloud: true,
+      remoteHash: 'remote_new_hash',
+      remotePasswordSetExplicitly: true,
+    }),
+    'remote_new_hash'
+  );
+
+  // Unsynced local user with pending offline claim retains their local hash until synced
+  assert.equal(
+    mergeRemotePasswordHash({
+      localHash: 'local_offline_hash',
+      localSyncedToCloud: false,
+      remoteHash: 'remote_stale_hash',
+      remotePasswordSetExplicitly: true,
+    }),
+    'local_offline_hash'
+  );
+
+  // When local hash is absent, remote explicit hash is adopted cleanly
+  assert.equal(
+    mergeRemotePasswordHash({
+      localHash: undefined,
+      localSyncedToCloud: false,
+      remoteHash: 'remote_hash',
+      remotePasswordSetExplicitly: true,
+    }),
+    'remote_hash'
+  );
+
+  // When remote password is not marked explicit, local hash stays intact
+  assert.equal(
+    mergeRemotePasswordHash({
+      localHash: 'local_hash',
+      localSyncedToCloud: true,
+      remoteHash: 'remote_unclaimed',
+      remotePasswordSetExplicitly: false,
+    }),
+    'local_hash'
+  );
+});
+
+test('stripSensitiveUserFields removes credential hashes without mutating original object', () => {
+  const original = {
+    id: 'u-123',
+    name: 'Test Inspector',
+    email: 'inspector@nflbd.com',
+    role: 'Viewer',
+    passwordHash: 'pbkdf2_sha256$100000$salt$secret',
+    rememberTokenHash: 'sha256$tokenhash',
+    password: 'plaintext_legacy',
+  };
+
+  const clean = stripSensitiveUserFields(original);
+  assert.equal(clean.id, 'u-123');
+  assert.equal(clean.name, 'Test Inspector');
+  assert.equal(clean.email, 'inspector@nflbd.com');
+  assert.equal(clean.role, 'Viewer');
+  assert.equal('passwordHash' in clean, false);
+  assert.equal('rememberTokenHash' in clean, false);
+  assert.equal('password' in clean, false);
+  // Original remains intact if still needed in-memory
+  assert.equal(original.passwordHash, 'pbkdf2_sha256$100000$salt$secret');
 });
