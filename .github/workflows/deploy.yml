@@ -24,7 +24,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install dependencies
         run: |
@@ -34,6 +34,7 @@ jobs:
       - name: Build
         env:
           VITE_BASE_PATH: /QMS-Quality-Management-System/
+          VITE_APP_BUILD_ID: ${{ github.sha }}
         run: npm run build
 
       - name: Upload artifact

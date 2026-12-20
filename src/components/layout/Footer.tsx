@@ -8,7 +8,7 @@ export const Footer: React.FC = () => {
           OQL: Analysis, (Garments Quality)
         </div>
         <div className="text-[11px] text-slate-400 dark:text-slate-500">
-          Northern Fashions Ltd. QMS Department &bull; BESTSELLER Buyer Observed Quality Level Compliance
+          APP DEVELOPED by Sabuj Mahmud, QMS Officer, Northern Fashions Ltd, 01404660817.
         </div>
       </div>
     </footer>

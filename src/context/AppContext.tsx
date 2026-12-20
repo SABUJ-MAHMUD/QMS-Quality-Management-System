@@ -218,7 +218,10 @@ try {
     localStorage.removeItem('gqa_qms_reports_clean_v2');
     localStorage.removeItem('gqa_qms_reports_clean_v1');
     localStorage.removeItem('gqa_qms_capa_clean_v3');
+    localStorage.removeItem('gqa_qms_capa_fresh_zero_v6');
     localStorage.removeItem('gqa_qms_monitoring_clean_v3');
+    localStorage.removeItem('gqa_qms_monitoring_fresh_zero_v6');
+    localStorage.removeItem('gqa_qms_deleted_reports_bin_v1');
     localStorage.removeItem('gqa_qms_defect_groups_v3');
     localStorage.removeItem('gqa_qms_defect_master_v3');
 
@@ -243,11 +246,11 @@ try {
 
 const STORAGE_KEYS = {
   REPORTS: 'gqa_qms_reports_fresh_zero_v6',
-  DELETED_REPORTS: 'gqa_qms_deleted_reports_bin_v1',
+  DELETED_REPORTS: 'gqa_qms_deleted_reports_bin_v2',
   DEFECT_GROUPS: 'gqa_qms_defect_groups_v4',
   DEFECT_MASTER: 'gqa_qms_defect_master_v4',
-  CAPA: 'gqa_qms_capa_fresh_zero_v6',
-  MONITORING: 'gqa_qms_monitoring_fresh_zero_v6',
+  CAPA: 'gqa_qms_capa_fresh_zero_v7',
+  MONITORING: 'gqa_qms_monitoring_fresh_zero_v7',
   SETTINGS: 'gqa_qms_settings_v3',
   USER_ROLE: 'gqa_qms_role_v3',
   AUTH: 'gqa_qms_auth_v3',
