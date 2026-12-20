@@ -38,6 +38,7 @@ import {
   getReportBrandLabel,
   getReportStageLabel,
 } from '../../utils/databaseFiltering';
+import { clampPageNumber } from '../../utils/reportSync';
 import { ExpandablePanel } from '../common/ExpandablePanel';
 
 type ActiveColumnPopoverKey =
@@ -94,6 +95,8 @@ export const DatabaseView: React.FC = () => {
   const [dupDeleteConfirmInput, setDupDeleteConfirmInput] = useState<string>('');
   const [isDeletingAction, setIsDeletingAction] = useState<boolean>(false);
   const [isReportNoExpanded, setIsReportNoExpanded] = useState<boolean>(false);
+  const [pageSize, setPageSize] = useState<number>(100);
+  const [currentPage, setCurrentPage] = useState<number>(1);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
@@ -303,6 +306,20 @@ export const DatabaseView: React.FC = () => {
     () => countActiveDatabaseFilters(columnFilters),
     [columnFilters]
   );
+
+  const effectivePageSize = pageSize > 0 ? pageSize : Math.max(1, displayReports.length);
+  const totalPages = Math.max(1, Math.ceil(displayReports.length / effectivePageSize));
+  const safePage = clampPageNumber(currentPage, displayReports.length, effectivePageSize);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [filteredReports.length, columnFilters, sortField, sortAsc, pageSize]);
+
+  const paginatedDisplayReports = useMemo(() => {
+    if (pageSize <= 0 || displayReports.length <= pageSize) return displayReports;
+    const start = (safePage - 1) * pageSize;
+    return displayReports.slice(start, start + pageSize);
+  }, [displayReports, pageSize, safePage]);
 
   const allDisplayedSelected =
     displayReports.length > 0 && displayReports.every((r) => selectedIds.includes(r.id));
@@ -1151,7 +1168,7 @@ export const DatabaseView: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    displayReports.map((r) => {
+                    paginatedDisplayReports.map((r) => {
                       const isRowSelected = selectedIds.includes(r.id);
                       const isDuplicate = duplicateIdSet.has(r.id);
                       const rowStickyBg = isRowSelected
@@ -1497,6 +1514,71 @@ export const DatabaseView: React.FC = () => {
                 </tbody>
               </table>
             </div>
+            {displayReports.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 mt-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-700 dark:text-slate-300">
+                <div className="flex items-center gap-2">
+                  <span>
+                    Showing{' '}
+                    <strong>
+                      {pageSize <= 0
+                        ? `1–${displayReports.length}`
+                        : `${(safePage - 1) * pageSize + 1}–${Math.min(safePage * pageSize, displayReports.length)}`}
+                    </strong>{' '}
+                    of <strong>{displayReports.length}</strong> records
+                  </span>
+                  <select
+                    aria-label="Rows per page"
+                    value={pageSize}
+                    onChange={(e) => setPageSize(Number(e.target.value))}
+                    className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md px-2 py-1 text-[11px] font-semibold cursor-pointer focus:outline-none"
+                  >
+                    <option value={50}>50 / page</option>
+                    <option value={100}>100 / page</option>
+                    <option value={250}>250 / page</option>
+                    <option value={0}>Show All</option>
+                  </select>
+                </div>
+                {pageSize > 0 && totalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setCurrentPage(1)}
+                      className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed font-semibold"
+                    >
+                      First
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed font-semibold"
+                    >
+                      Prev
+                    </button>
+                    <span className="px-2 font-mono font-bold text-[11px]">
+                      {safePage} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                      className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed font-semibold"
+                    >
+                      Next
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setCurrentPage(totalPages)}
+                      className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed font-semibold"
+                    >
+                      Last
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </>
         )}
       </ExpandablePanel>

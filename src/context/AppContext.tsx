@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   InspectionReport,
   DeletedReportReason,
@@ -23,7 +23,25 @@ import { calculateReportOql, calculateAggregatedOql, calculatePassRate, filterRe
 import { findDuplicateReportIds } from '../utils/dashboardAnalytics';
 import { firestoreService } from '../services/firestoreService';
 import { ensureFirestoreOnline, testConnection } from '../lib/firebase';
-import { isNavigatorOnline } from '../utils/firebaseConnection';
+import {
+  DEFAULT_QUOTA_COOLDOWN_MS,
+  isNavigatorOnline,
+  isQuotaExceededError,
+  isQuotaPaused,
+} from '../utils/firebaseConnection';
+import {
+  decideReportSyncStrategy,
+  getMaxUpdatedAt,
+  getSafeDeltaWatermark,
+  mergeIncrementalReports,
+  removeDeletedReportIds,
+} from '../utils/reportSync';
+import {
+  clearReportsCache,
+  loadReportsFromCache,
+  readSyncMeta,
+  saveReportsToCache,
+} from '../utils/localReportCache';
 import {
   detectAppHost,
   detectDeviceInfo,
@@ -576,7 +594,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     reportSource: loadSavedReportSource(),
   }));
 
-  // Core Data States - Initialized completely FRESH with 0 demo data
+  // Core Data States - Hydrated from IndexedDB (unlimited capacity for 1,400–10,000+ reports) with localStorage fallback
   const [reports, setReports] = useState<InspectionReport[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.REPORTS);
@@ -585,6 +603,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return [];
     }
   });
+  const [isCacheHydrated, setIsCacheHydrated] = useState<boolean>(false);
+  const reportsRef = useRef<InspectionReport[]>(reports);
+  const lastSyncedAtRef = useRef<string | null>(readSyncMeta().lastSyncedAt);
+  const serverCountRef = useRef<number | null>(readSyncMeta().serverCount);
+  const quotaPausedUntilRef = useRef<number>(0);
+  const quotaNoticeShownRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    reportsRef.current = reports;
+  }, [reports]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadReportsFromCache(STORAGE_KEYS.REPORTS)
+      .then((cached) => {
+        if (cancelled) return;
+        if (cached.reports.length > 0 && (cached.reports.length >= reportsRef.current.length || !lastSyncedAtRef.current)) {
+          reportsRef.current = cached.reports;
+          setReports(cached.reports);
+        }
+        if (cached.lastSyncedAt) {
+          lastSyncedAtRef.current = cached.lastSyncedAt;
+        }
+        if (cached.serverCount !== null) {
+          serverCountRef.current = cached.serverCount;
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsCacheHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const [defectGroups, setDefectGroups] = useState<DefectGroup[]>(() => {
     try {
@@ -624,17 +676,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(true);
   const [isSyncingData, setIsSyncingData] = useState<boolean>(false);
-  const [syncGeneration, setSyncGeneration] = useState<number>(0);
 
-  // Initial Firestore synchronization & real-time multi-user listeners (active only once signed in)
+  const handleCloudSyncError = useCallback((err: unknown, fallbackLabel?: string) => {
+    setIsFirebaseConnected(false);
+    if (isQuotaExceededError(err)) {
+      quotaPausedUntilRef.current = Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+      if (!quotaNoticeShownRef.current) {
+        quotaNoticeShownRef.current = true;
+        addNotification(
+          'warning',
+          'Daily cloud quota reached — showing locally cached data. Live sync resumes automatically after reset (midnight PT).'
+        );
+      }
+      return;
+    }
+    if (fallbackLabel) {
+      addNotification('warning', fallbackLabel);
+    }
+  }, []);
+
+  // Quota-efficient Firestore synchronization:
+  // 1) Verifies live server count via getCountFromServer (~1-2 read units for 1,400 docs)
+  // 2) Uses incremental delta listener (updatedAt > safeWatermark) so returning users read 0-2 docs instead of 1,400!
+  // 3) Automatically handles server wipes (count === 0) and deletes (tombstone delta / single reconcile)
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || !isCacheHydrated) return;
     let isMounted = true;
     let unsubReports: (() => void) | null = null;
     let unsubCapas: (() => void) | null = null;
     let unsubMonitoring: (() => void) | null = null;
 
     const handleOnline = () => {
+      if (isQuotaPaused(quotaPausedUntilRef.current)) return;
       void ensureFirestoreOnline().then(async () => {
         const ok = await testConnection();
         if (isMounted) setIsFirebaseConnected(ok);
@@ -649,43 +722,146 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.addEventListener('offline', handleOffline);
     }
 
-    const initCloudDatabase = () => {
-      try {
-        if (!isNavigatorOnline() && isMounted) {
-          setIsFirebaseConnected(false);
+    const initCloudDatabase = async () => {
+      if (!isNavigatorOnline()) {
+        if (isMounted) setIsFirebaseConnected(false);
+        return;
+      }
+      if (isQuotaPaused(quotaPausedUntilRef.current)) {
+        if (isMounted) setIsFirebaseConnected(false);
+        return;
+      }
+
+      let connectedNotified = false;
+      let fallbackBannerShown = false;
+      const notifyFallbackOnce = (err?: unknown) => {
+        if (!isMounted) return;
+        if (isQuotaExceededError(err)) {
+          handleCloudSyncError(err);
+          unsubReports?.();
+          unsubCapas?.();
+          unsubMonitoring?.();
+          return;
         }
+        setIsFirebaseConnected(false);
+        if (!fallbackBannerShown) {
+          fallbackBannerShown = true;
+          addNotification('warning', 'Cloud sync temporarily paused — displaying locally cached data.');
+        }
+      };
 
-        let connectedNotified = false;
-        let fallbackBannerShown = false;
-        const notifyFallbackOnce = () => {
-          if (!isMounted) return;
-          setIsFirebaseConnected(false);
-          if (!fallbackBannerShown) {
-            fallbackBannerShown = true;
-            addNotification('warning', 'Cloud sync temporarily paused — displaying locally cached data.');
-          }
-        };
-
-        // Attach real-time listeners immediately; mark connected cleanly when data arrives
-        unsubReports = firestoreService.subscribeReports(
-          (remoteReports) => {
+      const attachDeltaListener = (watermarkIso: string) => {
+        if (!isMounted || isQuotaPaused(quotaPausedUntilRef.current)) return;
+        unsubReports?.();
+        unsubReports = firestoreService.subscribeReportsSince(
+          watermarkIso,
+          (changedReports) => {
             if (!isMounted) return;
             setIsFirebaseConnected(true);
-            setReports(remoteReports);
-            if (!connectedNotified && syncGeneration === 0) {
+            quotaNoticeShownRef.current = false;
+            if (changedReports.length > 0) {
+              const merged = mergeIncrementalReports(reportsRef.current, changedReports);
+              reportsRef.current = merged;
+              setReports(merged);
+              const maxUpdated = getMaxUpdatedAt(changedReports, lastSyncedAtRef.current || new Date().toISOString());
+              lastSyncedAtRef.current = maxUpdated;
+              serverCountRef.current = merged.length;
+              void saveReportsToCache({
+                reports: merged,
+                lastSyncedAt: maxUpdated,
+                serverCount: merged.length,
+              });
+            }
+            if (!connectedNotified) {
               connectedNotified = true;
-              addNotification('success', 'Connected to Firebase Cloud Firestore real-time sync.');
+              addNotification('success', 'Connected to Firebase Cloud Firestore (Smart Delta Sync active).');
             }
           },
-          () => notifyFallbackOnce()
+          (err) => notifyFallbackOnce(err)
         );
+      };
+
+      try {
+        await ensureFirestoreOnline();
+        const serverCount = await firestoreService.getReportsCountFromServer();
+        if (!isMounted) return;
+
+        const nowIso = new Date().toISOString();
+        const strategy = decideReportSyncStrategy({
+          serverCount,
+          localCount: reportsRef.current.length,
+          lastSyncedAt: lastSyncedAtRef.current,
+        });
+
+        if (strategy === 'empty_reset') {
+          const hadLocal = reportsRef.current.length > 0;
+          reportsRef.current = [];
+          setReports([]);
+          lastSyncedAtRef.current = nowIso;
+          serverCountRef.current = 0;
+          void clearReportsCache();
+          try {
+            localStorage.removeItem(STORAGE_KEYS.REPORTS);
+          } catch {
+            // ignore
+          }
+          setIsFirebaseConnected(true);
+          if (hadLocal) {
+            addNotification('info', 'Cloud database is empty (0 reports). Display synced to fresh state.');
+          }
+          attachDeltaListener(getSafeDeltaWatermark(nowIso));
+        } else if (strategy === 'full_sync') {
+          const remoteReports = await firestoreService.fetchReportsFromServer();
+          if (!isMounted) return;
+          reportsRef.current = remoteReports;
+          setReports(remoteReports);
+          const syncIso = getMaxUpdatedAt(remoteReports, nowIso);
+          lastSyncedAtRef.current = syncIso;
+          serverCountRef.current = remoteReports.length;
+          void saveReportsToCache({
+            reports: remoteReports,
+            lastSyncedAt: syncIso,
+            serverCount: remoteReports.length,
+          });
+          setIsFirebaseConnected(true);
+          attachDeltaListener(getSafeDeltaWatermark(syncIso));
+        } else if (strategy === 'reconcile_deletes') {
+          const safeWatermark = getSafeDeltaWatermark(lastSyncedAtRef.current);
+          const deletedIds = await firestoreService.fetchDeletedReportIdsSince(safeWatermark);
+          if (!isMounted) return;
+          let reconciled = removeDeletedReportIds(reportsRef.current, deletedIds);
+          if (serverCount !== null && reconciled.length !== serverCount) {
+            // Fallback for direct Firebase Console deletions outside Recovery Bin
+            reconciled = await firestoreService.fetchReportsFromServer();
+            if (!isMounted) return;
+          }
+          reportsRef.current = reconciled;
+          setReports(reconciled);
+          const syncIso = getMaxUpdatedAt(reconciled, nowIso);
+          lastSyncedAtRef.current = syncIso;
+          serverCountRef.current = serverCount ?? reconciled.length;
+          void saveReportsToCache({
+            reports: reconciled,
+            lastSyncedAt: syncIso,
+            serverCount: serverCount ?? reconciled.length,
+          });
+          setIsFirebaseConnected(true);
+          attachDeltaListener(getSafeDeltaWatermark(syncIso));
+        } else {
+          // 'delta_only': cache matches server count — listen ONLY for new/updated docs!
+          serverCountRef.current = serverCount ?? reportsRef.current.length;
+          setIsFirebaseConnected(true);
+          attachDeltaListener(getSafeDeltaWatermark(lastSyncedAtRef.current));
+        }
+
+        if (!isMounted || isQuotaPaused(quotaPausedUntilRef.current)) return;
 
         unsubCapas = firestoreService.subscribeCapas(
           (remoteCapas) => {
             if (!isMounted) return;
             setCapas(remoteCapas);
           },
-          () => notifyFallbackOnce()
+          (err) => notifyFallbackOnce(err)
         );
 
         unsubMonitoring = firestoreService.subscribeMonitoring(
@@ -693,33 +869,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (!isMounted) return;
             setMonitoringRecords(remoteMon);
           },
-          () => notifyFallbackOnce()
+          (err) => notifyFallbackOnce(err)
         );
-
-        // Run startup connectivity check only if real-time listener hasn't verified connectivity after 1.5s
-        const healthTimer = window.setTimeout(() => {
-          if (!isMounted || connectedNotified) return;
-          void testConnection().then((isHealthy) => {
-            if (!isMounted) return;
-            setIsFirebaseConnected(isHealthy);
-            if (isHealthy && !connectedNotified && syncGeneration === 0) {
-              connectedNotified = true;
-              addNotification('success', 'Connected to Firebase Cloud Firestore real-time sync.');
-            }
-          });
-        }, 1500);
-        return () => {
-          window.clearTimeout(healthTimer);
-        };
-      } catch {
-        if (isMounted) setIsFirebaseConnected(false);
-        return undefined;
+      } catch (err) {
+        notifyFallbackOnce(err);
       }
     };
-    const cleanupHealthTimer = initCloudDatabase();
+
+    void initCloudDatabase();
+
     return () => {
       isMounted = false;
-      cleanupHealthTimer?.();
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);
@@ -728,7 +888,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubCapas?.();
       unsubMonitoring?.();
     };
-  }, [isAuthenticated, syncGeneration]);
+  }, [isAuthenticated, isCacheHydrated, handleCloudSyncError]);
 
   // Live role enforcement & session usage telemetry sync
   useEffect(() => {
@@ -739,6 +899,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 1-time per tab session presence sync so auto-restored/existing users show in Usage Directory
     const runPresenceSync = async () => {
+      if (!isNavigatorOnline() || isQuotaPaused(quotaPausedUntilRef.current)) return;
       try {
         const alreadySyncedEmail = window.sessionStorage?.getItem('gqa_oql_presence_synced_v1');
         if (alreadySyncedEmail === cleanEmail) return;
@@ -911,13 +1072,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     });
 
-    // Gentle 4-minute heartbeat while tab is visible so live-online indicator stays accurate with minimal writes
+    // Gentle 15-minute heartbeat while tab is visible to keep presence accurate with ~73% fewer writes
     let lastHeartbeatAt = Date.now();
     const maybeSendHeartbeat = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      if (!isNavigatorOnline()) return;
+      if (!isNavigatorOnline() || isQuotaPaused(quotaPausedUntilRef.current)) return;
       const now = Date.now();
-      if (now - lastHeartbeatAt < 4 * 60 * 1000) return;
+      if (now - lastHeartbeatAt < 15 * 60 * 1000) return;
       lastHeartbeatAt = now;
       void firestoreService.syncSessionHeartbeat(cleanEmail);
     };
@@ -1041,7 +1202,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setIsLoadingAppUsers(true);
 
     // One-time cleanup of legacy orphaned demo account from Firestore when Super Admin opens app
-    if (isSuper) {
+    if (isSuper && !isQuotaPaused(quotaPausedUntilRef.current)) {
       try {
         if (!localStorage.getItem('NFL_LEGACY_DEMO_PURGED_V1')) {
           localStorage.setItem('NFL_LEGACY_DEMO_PURGED_V1', '1');
@@ -1243,38 +1404,110 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    if (isQuotaPaused(quotaPausedUntilRef.current)) {
+      setIsFirebaseConnected(false);
+      addNotification(
+        'warning',
+        'Daily cloud quota reached — showing locally cached data. Retry after midnight PT reset.'
+      );
+      setIsSyncingData(false);
+      return;
+    }
+
     try {
       await ensureFirestoreOnline();
-      const [remoteReports, remoteCapas, remoteMon] = await Promise.all([
-        firestoreService.fetchReportsFromServer(),
+      const nowIso = new Date().toISOString();
+      const serverCount = await firestoreService.getReportsCountFromServer();
+      const strategy = decideReportSyncStrategy({
+        serverCount,
+        localCount: reportsRef.current.length,
+        lastSyncedAt: lastSyncedAtRef.current,
+      });
+
+      let nextReports = reportsRef.current;
+      let deltaInfo = '0 changes';
+
+      if (strategy === 'empty_reset') {
+        nextReports = [];
+        lastSyncedAtRef.current = nowIso;
+        serverCountRef.current = 0;
+        await clearReportsCache();
+        try {
+          localStorage.removeItem(STORAGE_KEYS.REPORTS);
+        } catch {
+          // ignore
+        }
+        deltaInfo = 'database empty';
+      } else if (strategy === 'full_sync') {
+        nextReports = await firestoreService.fetchReportsFromServer();
+        lastSyncedAtRef.current = getMaxUpdatedAt(nextReports, nowIso);
+        serverCountRef.current = nextReports.length;
+        await saveReportsToCache({
+          reports: nextReports,
+          lastSyncedAt: lastSyncedAtRef.current,
+          serverCount: nextReports.length,
+        });
+        deltaInfo = `${nextReports.length} synced`;
+      } else if (strategy === 'reconcile_deletes') {
+        const safeWatermark = getSafeDeltaWatermark(lastSyncedAtRef.current);
+        const deletedIds = await firestoreService.fetchDeletedReportIdsSince(safeWatermark);
+        nextReports = removeDeletedReportIds(reportsRef.current, deletedIds);
+        if (serverCount !== null && nextReports.length !== serverCount) {
+          nextReports = await firestoreService.fetchReportsFromServer();
+        }
+        lastSyncedAtRef.current = getMaxUpdatedAt(nextReports, nowIso);
+        serverCountRef.current = serverCount ?? nextReports.length;
+        await saveReportsToCache({
+          reports: nextReports,
+          lastSyncedAt: lastSyncedAtRef.current,
+          serverCount: serverCountRef.current,
+        });
+        deltaInfo = 'reconciled';
+      } else {
+        const safeWatermark = getSafeDeltaWatermark(lastSyncedAtRef.current);
+        const changed = await firestoreService.fetchReportsSince(safeWatermark);
+        if (changed.length > 0) {
+          nextReports = mergeIncrementalReports(reportsRef.current, changed);
+          lastSyncedAtRef.current = getMaxUpdatedAt(changed, lastSyncedAtRef.current || nowIso);
+          serverCountRef.current = serverCount ?? nextReports.length;
+          await saveReportsToCache({
+            reports: nextReports,
+            lastSyncedAt: lastSyncedAtRef.current,
+            serverCount: serverCountRef.current,
+          });
+          deltaInfo = `+${changed.length} updated`;
+        }
+      }
+
+      const [remoteCapas, remoteMon] = await Promise.all([
         firestoreService.fetchCapasFromServer(),
         firestoreService.fetchMonitoringFromServer(),
       ]);
 
-      setReports(remoteReports);
+      reportsRef.current = nextReports;
+      setReports(nextReports);
       setCapas(remoteCapas);
       setMonitoringRecords(remoteMon);
       setIsFirebaseConnected(true);
-      setSyncGeneration((prev) => prev + 1);
+      quotaNoticeShownRef.current = false;
 
       addNotification(
         'success',
-        `Reloaded latest updates from cloud (${remoteReports.length} inspection reports synced).`
+        `Synced latest cloud updates (${nextReports.length} reports • ${deltaInfo}).`
       );
     } catch (err) {
       console.warn('Manual cloud reload note:', err);
-      setIsFirebaseConnected(false);
-      addNotification('warning', 'Unable to reach cloud server right now. Showing last synced reports.');
+      handleCloudSyncError(err, 'Unable to reach cloud server right now. Showing last synced reports.');
     } finally {
       setIsSyncingData(false);
     }
-  }, [isSyncingData]);
+  }, [isSyncingData, handleCloudSyncError]);
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([
     {
       id: 'notif-fresh',
       type: 'info',
-      message: 'OQL: Analysis ready. Connected to Firebase Firestore.',
+      message: 'OQL: Analysis ready.',
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -1301,8 +1534,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.removeEventListener('qms:app-update-available', onAppUpdate);
   }, []);
 
-  // Sync state to localStorage asynchronously with debounce so UI & main thread stay fast
-  useEffect(() => scheduleStorageWrite(STORAGE_KEYS.REPORTS, reports, 1200), [reports]);
+  // Sync reports to IndexedDB (no 5MB cap) + lightweight localStorage fallback; debounce other collections
+  useEffect(() => {
+    if (!isCacheHydrated) return;
+    const timer = window.setTimeout(() => {
+      void saveReportsToCache({
+        reports,
+        lastSyncedAt: lastSyncedAtRef.current,
+        serverCount: serverCountRef.current,
+      });
+    }, 1200);
+    const cancelLocal =
+      reports.length <= 1500
+        ? scheduleStorageWrite(STORAGE_KEYS.REPORTS, reports, 1400)
+        : undefined;
+    return () => {
+      window.clearTimeout(timer);
+      cancelLocal?.();
+    };
+  }, [reports, isCacheHydrated]);
   useEffect(() => scheduleStorageWrite(STORAGE_KEYS.DEFECT_GROUPS, defectGroups, 500), [defectGroups]);
   useEffect(() => scheduleStorageWrite(STORAGE_KEYS.DEFECT_MASTER, defectMaster, 500), [defectMaster]);
   useEffect(() => scheduleStorageWrite(STORAGE_KEYS.CAPA, capas, 1000), [capas]);
@@ -1369,8 +1619,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
   const [isLoadingDeletedReports, setIsLoadingDeletedReports] = useState<boolean>(false);
 
+  // Subscribe lazily to Recovery Bin ONLY when Settings tab is open (saves up to 500 reads per Admin login)
   useEffect(() => {
-    if (!canManageSettings || !isAuthenticated) return;
+    if (!canManageSettings || !isAuthenticated || activeTab !== 'settings') return;
+    if (isQuotaPaused(quotaPausedUntilRef.current)) return;
     setIsLoadingDeletedReports(true);
     const unsub = firestoreService.subscribeDeletedReports(
       (list) => {
@@ -1382,15 +1634,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           // ignore storage quota errors on very large bins
         }
       },
-      () => {
+      (err) => {
         setIsLoadingDeletedReports(false);
+        if (isQuotaExceededError(err)) {
+          handleCloudSyncError(err);
+        }
       }
     );
     return () => unsub();
-  }, [canManageSettings, isAuthenticated]);
+  }, [canManageSettings, isAuthenticated, activeTab, handleCloudSyncError]);
 
   const refreshDeletedReports = useCallback(async () => {
-    if (!canManageSettings) return;
+    if (!canManageSettings || isQuotaPaused(quotaPausedUntilRef.current)) return;
     setIsLoadingDeletedReports(true);
     try {
       const list = await firestoreService.fetchDeletedReportsFromServer();
@@ -1400,12 +1655,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch {
         // ignore
       }
-    } catch {
-      // ignore transient error
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        handleCloudSyncError(err);
+      }
     } finally {
       setIsLoadingDeletedReports(false);
     }
-  }, [canManageSettings]);
+  }, [canManageSettings, handleCloudSyncError]);
 
   const guardedSetActiveTab = useCallback(
     (tab: string) => {
@@ -1493,6 +1750,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    reportsRef.current = [];
+    lastSyncedAtRef.current = new Date().toISOString();
+    serverCountRef.current = 0;
+    void clearReportsCache();
     setReports([]);
     setCapas([]);
     setMonitoringRecords([]);
@@ -1605,6 +1866,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
       .catch((err) => {
         console.error('Failed to sync new report to Firestore:', err);
+        if (isQuotaExceededError(err)) {
+          handleCloudSyncError(err);
+          return;
+        }
         addNotification(
           'warning',
           `Report ${data.reportNumber} saved locally, but cloud sync failed (${err?.message || 'network/permissions'}).`
@@ -1640,6 +1905,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         firestoreService.saveReport(updated).catch((err) => {
           console.error('Failed to sync updated report to Firestore:', err);
+          if (isQuotaExceededError(err)) {
+            handleCloudSyncError(err);
+            return;
+          }
           addNotification('warning', 'Report updated locally; cloud sync error occurred.');
         });
         return updated;

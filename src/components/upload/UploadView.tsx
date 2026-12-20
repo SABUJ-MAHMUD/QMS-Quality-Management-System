@@ -52,9 +52,29 @@ export const UploadView: React.FC = () => {
   const [processingStatusText, setProcessingStatusText] = useState('');
   const [currentDraft, setCurrentDraft] = useState<ExtractedInspectionDraft | null>(null);
   const [archiveSearch, setArchiveSearch] = useState('');
+  const [visibleArchiveCount, setVisibleArchiveCount] = useState(40);
   const [deleteTarget, setDeleteTarget] = useState<InspectionReport | null>(null);
   const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
+
+  const filteredArchiveReports = useMemo(() => {
+    if (!archiveSearch.trim()) return reports;
+    const q = archiveSearch.toLowerCase();
+    return reports.filter(
+      (r) =>
+        (r.orderNumber || '').toLowerCase().includes(q) ||
+        (r.reportNumber || '').toLowerCase().includes(q) ||
+        (r.styleNumber || '').toLowerCase().includes(q) ||
+        (r.styleName || '').toLowerCase().includes(q) ||
+        (r.inspector || '').toLowerCase().includes(q) ||
+        (r.inspectionType || '').toLowerCase().includes(q)
+    );
+  }, [reports, archiveSearch]);
+
+  const visibleArchiveReports = useMemo(
+    () => filteredArchiveReports.slice(0, visibleArchiveCount),
+    [filteredArchiveReports, visibleArchiveCount]
+  );
 
   // Dynamic 12-month options centered around selectedTargetMonth year + any months in existing reports
   const targetMonthOptions = useMemo(() => {
@@ -337,7 +357,10 @@ export const UploadView: React.FC = () => {
                   type="text"
                   placeholder="Search NOF, Style, Inspector..."
                   value={archiveSearch}
-                  onChange={(e) => setArchiveSearch(e.target.value)}
+                  onChange={(e) => {
+                    setArchiveSearch(e.target.value);
+                    setVisibleArchiveCount(40);
+                  }}
                   className="w-full pl-8 pr-3 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500"
                 />
               </div>
@@ -362,23 +385,11 @@ export const UploadView: React.FC = () => {
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                {reports
-                  .filter((r) => {
-                    if (!archiveSearch.trim()) return true;
-                    const q = archiveSearch.toLowerCase();
-                    return (
-                      (r.orderNumber || '').toLowerCase().includes(q) ||
-                      (r.reportNumber || '').toLowerCase().includes(q) ||
-                      (r.styleNumber || '').toLowerCase().includes(q) ||
-                      (r.styleName || '').toLowerCase().includes(q) ||
-                      (r.inspector || '').toLowerCase().includes(q) ||
-                      (r.inspectionType || '').toLowerCase().includes(q)
-                    );
-                  })
-                  .map((r) => (
-                    <div
-                      key={r.id}
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  {visibleArchiveReports.map((r) => (
+                      <div
+                        key={r.id}
                       className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-sky-400 hover:shadow-xs transition-all bg-slate-50/70 dark:bg-slate-800/50 flex flex-col justify-between"
                     >
                       <div className="space-y-2">
@@ -472,9 +483,31 @@ export const UploadView: React.FC = () => {
                           </button>
                         )}
                       </div>
-                    </div>
-                  ))}
-              </div>
+                      </div>
+                    ))}
+                </div>
+                {filteredArchiveReports.length > visibleArchiveReports.length && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-3 border-t border-slate-200 dark:border-slate-700 text-xs">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Showing {visibleArchiveReports.length} of {filteredArchiveReports.length} reports
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleArchiveCount((c) => c + 40)}
+                      className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold cursor-pointer"
+                    >
+                      Load 40 More
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleArchiveCount(filteredArchiveReports.length)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Show All ({filteredArchiveReports.length})
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

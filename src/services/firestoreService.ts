@@ -13,6 +13,8 @@ import {
   onSnapshot,
   writeBatch,
   orderBy,
+  where,
+  getCountFromServer,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -117,8 +119,84 @@ export const firestoreService = {
       });
       list.sort((a, b) => (b.createdAt || b.inspectionDate || '').localeCompare(a.createdAt || a.inspectionDate || ''));
       return list;
-    } catch {
-      return this.fetchReports();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
+      return [];
+    }
+  },
+
+  async getReportsCountFromServer(): Promise<number | null> {
+    try {
+      const snap = await getCountFromServer(collection(db, 'reports'));
+      const count = snap.data().count;
+      return typeof count === 'number' && Number.isFinite(count) ? count : null;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'reports');
+      return null;
+    }
+  },
+
+  async fetchReportsSince(watermarkIso: string): Promise<InspectionReport[]> {
+    const path = 'reports';
+    try {
+      const q = query(collection(db, path), where('updatedAt', '>', watermarkIso));
+      const snap = await getDocsFromServer(q);
+      const list: InspectionReport[] = [];
+      snap.forEach((docSnap) => {
+        list.push({ id: docSnap.id, ...(docSnap.data() as Omit<InspectionReport, 'id'>) });
+      });
+      list.sort((a, b) => (b.createdAt || b.inspectionDate || '').localeCompare(a.createdAt || a.inspectionDate || ''));
+      return list;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+      return [];
+    }
+  },
+
+  subscribeReportsSince(
+    watermarkIso: string,
+    onDelta: (changedReports: InspectionReport[]) => void,
+    onError?: (err: unknown) => void
+  ): () => void {
+    const path = 'reports';
+    const q = watermarkIso
+      ? query(collection(db, path), where('updatedAt', '>', watermarkIso))
+      : collection(db, path);
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list: InspectionReport[] = [];
+        snap.forEach((d) => {
+          list.push({ id: d.id, ...(d.data() as Omit<InspectionReport, 'id'>) });
+        });
+        list.sort((a, b) => (b.createdAt || b.inspectionDate || '').localeCompare(a.createdAt || a.inspectionDate || ''));
+        onDelta(list);
+      },
+      (err) => {
+        if (onError) {
+          onError(err);
+        } else {
+          handleFirestoreError(err, OperationType.LIST, path);
+        }
+      }
+    );
+  },
+
+  async fetchDeletedReportIdsSince(sinceIso: string): Promise<string[]> {
+    try {
+      const q = sinceIso
+        ? query(collection(db, 'deleted_reports'), where('deletedAt', '>', sinceIso), limit(500))
+        : query(collection(db, 'deleted_reports'), orderBy('deletedAt', 'desc'), limit(500));
+      const snap = await getDocsFromServer(q);
+      const ids: string[] = [];
+      snap.forEach((d) => {
+        const data = d.data() as Partial<DeletedReportRecord>;
+        ids.push(data.originalReportId || d.id);
+      });
+      return ids;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'deleted_reports');
+      return [];
     }
   },
 
