@@ -16,11 +16,40 @@ service cloud.firestore {
       return request.resource.data;
     }
 
-    // 1. Inspection Reports
+    // 1. Inspection Reports (Atomic Trash-Before-Delete: NO report can be deleted unless archived in /deleted_reports in the same batch)
     match /reports/{reportId} {
       allow get: if isValidId(reportId);
       allow list: if true;
-      allow create, update, delete: if isValidId(reportId);
+      allow create, update: if isValidId(reportId);
+      allow delete: if isValidId(reportId) &&
+        existsAfter(/databases/$(database)/documents/deleted_reports/$(reportId));
+    }
+
+    function isValidDeletedReport(data, reportId) {
+      return data.keys().hasAll(['id', 'originalReportId', 'reportNumber', 'deletedAt', 'deletedBy', 'deletedReason', 'report']) &&
+        data.keys().hasOnly(['id', 'originalReportId', 'reportNumber', 'orderNumber', 'styleNumber', 'buyer', 'reportSource', 'inspectionDate', 'oql', 'deletedAt', 'deletedBy', 'deletedByName', 'deletedReason', 'report']) &&
+        data.id is string && data.id == reportId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.originalReportId is string && data.originalReportId == reportId && data.originalReportId.size() > 0 && data.originalReportId.size() <= 128 &&
+        data.reportNumber is string && data.reportNumber.size() >= 1 && data.reportNumber.size() <= 180 &&
+        (!('orderNumber' in data) || (data.orderNumber is string && data.orderNumber.size() <= 240)) &&
+        (!('styleNumber' in data) || (data.styleNumber is string && data.styleNumber.size() <= 120)) &&
+        (!('buyer' in data) || (data.buyer is string && data.buyer.size() <= 120)) &&
+        (!('reportSource' in data) || (data.reportSource is string && data.reportSource in ['BSQC', 'AQC'] && data.reportSource.size() <= 16)) &&
+        (!('inspectionDate' in data) || (data.inspectionDate is string && data.inspectionDate.size() <= 32)) &&
+        (!('oql' in data) || (data.oql is number && data.oql >= 0 && data.oql <= 1000)) &&
+        data.deletedAt is string && data.deletedAt.size() > 0 && data.deletedAt.size() <= 64 &&
+        data.deletedBy is string && data.deletedBy.size() > 0 && data.deletedBy.size() <= 160 &&
+        (!('deletedByName' in data) || (data.deletedByName is string && data.deletedByName.size() <= 120)) &&
+        data.deletedReason is string && data.deletedReason in ['manual_single', 'manual_bulk', 'duplicate_cleanup', 'workspace_wipe'] && data.deletedReason.size() <= 48 &&
+        data.report is map && data.report.id is string && data.report.id == reportId;
+    }
+
+    // 1b. Report Recovery Bin (Soft-Deleted Reports Archive)
+    match /deleted_reports/{reportId} {
+      allow get: if isValidId(reportId);
+      allow list: if true;
+      allow create, update: if isValidId(reportId) && isValidDeletedReport(incoming(), reportId);
+      allow delete: if isValidId(reportId);
     }
 
     // 2. Defect Groups Catalog

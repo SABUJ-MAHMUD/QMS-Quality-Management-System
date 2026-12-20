@@ -11,10 +11,14 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
+  writeBatch,
+  orderBy,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   InspectionReport,
+  DeletedReportReason,
+  DeletedReportRecord,
   DefectGroup,
   DefectMasterItem,
   CAPARecord,
@@ -23,6 +27,7 @@ import {
   AdminRequestStatus,
   UserRole,
 } from '../types';
+import { buildDeletedReportRecord } from '../utils/reportRecovery';
 
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 import { isFreshNotice, isNoticeVersion, sanitizeHostId } from '../utils/appRelease';
@@ -126,13 +131,220 @@ export const firestoreService = {
     }
   },
 
-  async deleteReport(id: string): Promise<void> {
-    const path = `reports/${id}`;
+  async archiveAndDeleteReport(
+    report: InspectionReport,
+    actor: { email: string; name?: string },
+    reason: DeletedReportReason
+  ): Promise<DeletedReportRecord> {
+    const path = `reports/${report.id}`;
+    const archived = buildDeletedReportRecord(
+      report,
+      actor.email,
+      actor.name || 'Super Admin',
+      reason
+    );
     try {
-      await deleteDoc(doc(db, 'reports', id));
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'deleted_reports', archived.id), sanitizeForFirestore(archived));
+      batch.delete(doc(db, 'reports', archived.id));
+      await batch.commit();
+      return archived;
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, path);
+      throw err;
     }
+  },
+
+  async archiveAndDeleteReportsBatch(
+    reports: InspectionReport[],
+    actor: { email: string; name?: string },
+    reason: DeletedReportReason
+  ): Promise<DeletedReportRecord[]> {
+    const nowIso = new Date().toISOString();
+    const archivedList = reports.map((report) =>
+      buildDeletedReportRecord(report, actor.email, actor.name || 'Super Admin', reason, nowIso)
+    );
+    const CHUNK_SIZE = 200; // 200 reports * 2 ops = 400 ops (safely below Firestore 500-op batch cap)
+    try {
+      for (let i = 0; i < archivedList.length; i += CHUNK_SIZE) {
+        const chunk = archivedList.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          batch.set(doc(db, 'deleted_reports', item.id), sanitizeForFirestore(item));
+          batch.delete(doc(db, 'reports', item.id));
+        }
+        await batch.commit();
+      }
+      return archivedList;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'reports');
+      throw err;
+    }
+  },
+
+  async restoreDeletedReport(
+    deletedRecord: DeletedReportRecord,
+    actorEmail: string
+  ): Promise<InspectionReport> {
+    const nowIso = new Date().toISOString();
+    const restored: InspectionReport = {
+      ...deletedRecord.report,
+      id: deletedRecord.originalReportId,
+      updatedAt: nowIso,
+      auditLogs: [
+        ...(Array.isArray(deletedRecord.report.auditLogs) ? deletedRecord.report.auditLogs : []),
+        {
+          timestamp: nowIso,
+          user: actorEmail || 'Super Admin',
+          action: 'Restored from Recovery Bin',
+          details: `Restored report ${deletedRecord.reportNumber} (previously removed: ${deletedRecord.deletedReason})`,
+        },
+      ],
+    };
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'reports', restored.id), sanitizeForFirestore(restored));
+      batch.delete(doc(db, 'deleted_reports', deletedRecord.id));
+      await batch.commit();
+      return restored;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `reports/${restored.id}`);
+      throw err;
+    }
+  },
+
+  async restoreDeletedReportsBatch(
+    deletedRecords: DeletedReportRecord[],
+    actorEmail: string
+  ): Promise<InspectionReport[]> {
+    const nowIso = new Date().toISOString();
+    const restoredList: InspectionReport[] = deletedRecords.map((deletedRecord) => ({
+      ...deletedRecord.report,
+      id: deletedRecord.originalReportId,
+      updatedAt: nowIso,
+      auditLogs: [
+        ...(Array.isArray(deletedRecord.report.auditLogs) ? deletedRecord.report.auditLogs : []),
+        {
+          timestamp: nowIso,
+          user: actorEmail || 'Super Admin',
+          action: 'Restored from Recovery Bin',
+          details: `Bulk restored report ${deletedRecord.reportNumber}`,
+        },
+      ],
+    }));
+    const CHUNK_SIZE = 200;
+    try {
+      for (let i = 0; i < restoredList.length; i += CHUNK_SIZE) {
+        const chunk = restoredList.slice(i, i + CHUNK_SIZE);
+        const origChunk = deletedRecords.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (let j = 0; j < chunk.length; j += 1) {
+          batch.set(doc(db, 'reports', chunk[j].id), sanitizeForFirestore(chunk[j]));
+          batch.delete(doc(db, 'deleted_reports', origChunk[j].id));
+        }
+        await batch.commit();
+      }
+      return restoredList;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'reports');
+      throw err;
+    }
+  },
+
+  async saveReportsBatch(reports: InspectionReport[]): Promise<void> {
+    const CHUNK_SIZE = 250;
+    try {
+      for (let i = 0; i < reports.length; i += CHUNK_SIZE) {
+        const chunk = reports.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const r of chunk) {
+          batch.set(doc(db, 'reports', r.id), sanitizeForFirestore(r));
+        }
+        await batch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'reports');
+      throw err;
+    }
+  },
+
+  async permanentlyDeleteArchivedReport(id: string): Promise<void> {
+    const path = `deleted_reports/${id}`;
+    try {
+      await deleteDoc(doc(db, 'deleted_reports', id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+      throw err;
+    }
+  },
+
+  async fetchDeletedReportsFromServer(): Promise<DeletedReportRecord[]> {
+    const path = 'deleted_reports';
+    try {
+      const q = query(collection(db, path), orderBy('deletedAt', 'desc'), limit(500));
+      let snap;
+      try {
+        snap = await getDocsFromServer(q);
+      } catch {
+        snap = await getDocs(q);
+      }
+      const list: DeletedReportRecord[] = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data() as DeletedReportRecord;
+        if (data?.report) {
+          list.push({ ...data, id: docSnap.id });
+        }
+      });
+      return list;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, path);
+      return [];
+    }
+  },
+
+  subscribeDeletedReports(
+    onUpdate: (records: DeletedReportRecord[]) => void,
+    onError?: (err: unknown) => void
+  ): () => void {
+    const path = 'deleted_reports';
+    const q = query(collection(db, path), orderBy('deletedAt', 'desc'), limit(500));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list: DeletedReportRecord[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as DeletedReportRecord;
+          if (data?.report) {
+            list.push({ ...data, id: d.id });
+          }
+        });
+        onUpdate(list);
+      },
+      (err) => {
+        if (onError) {
+          onError(err);
+        }
+      }
+    );
+  },
+
+  async deleteReport(id: string, fallbackReport?: InspectionReport, actor?: { email: string; name?: string }, reason: DeletedReportReason = 'manual_single'): Promise<void> {
+    if (fallbackReport) {
+      await this.archiveAndDeleteReport(
+        fallbackReport,
+        actor || { email: SUPER_ADMIN_EMAIL, name: 'Super Admin' },
+        reason
+      );
+      return;
+    }
+    const snap = await getDoc(doc(db, 'reports', id));
+    if (!snap.exists()) return;
+    const existing = { id: snap.id, ...(snap.data() as Omit<InspectionReport, 'id'>) };
+    await this.archiveAndDeleteReport(
+      existing,
+      actor || { email: SUPER_ADMIN_EMAIL, name: 'Super Admin' },
+      reason
+    );
   },
 
   subscribeReports(

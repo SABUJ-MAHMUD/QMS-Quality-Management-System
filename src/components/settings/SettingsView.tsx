@@ -31,6 +31,8 @@ import {
   normalizeEmail,
   SUPER_ADMIN_EMAIL,
 } from '../../utils/authSecurity';
+import { WIPE_CONFIRM_PHRASE, matchesConfirmPhrase } from '../../utils/reportRecovery';
+import { ReportRecoverySection } from './ReportRecoverySection';
 
 const CURRENT_APP_BUILD_ID = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev';
 const CURRENT_APP_BUILT_AT = typeof __APP_BUILT_AT__ !== 'undefined' ? __APP_BUILT_AT__ : '';
@@ -48,6 +50,7 @@ export const SettingsView: React.FC = () => {
     restoreDemoData,
     clearAllData,
     canManageSettings,
+    canDeleteReports,
     addNotification,
     appUsers,
     isLoadingAppUsers,
@@ -65,6 +68,8 @@ export const SettingsView: React.FC = () => {
   const [isBroadcastingUpdate, setIsBroadcastingUpdate] = useState(false);
   const [updateCheckStatus, setUpdateCheckStatus] = useState<string>('');
   const [showWipeConfirm, setShowWipeConfirm] = useState(false);
+  const [wipeConfirmInput, setWipeConfirmInput] = useState('');
+  const [isWiping, setIsWiping] = useState(false);
 
   // Section 7: Registered Users Directory, Live Online Presence & Admin Access Control
   const [userSearchQuery, setUserSearchQuery] = useState<string>('');
@@ -441,7 +446,7 @@ export const SettingsView: React.FC = () => {
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
             <span className="font-bold text-slate-900 block mb-1">1. Admin</span>
-            <p className="text-slate-500 text-[11px]">Super Admin ({SUPER_ADMIN_EMAIL}) and Admin-granted users: full PDF uploads, edits, and settings.</p>
+            <p className="text-slate-500 text-[11px]">Upload PDFs, edit records, and manage settings. Only Super Admin ({SUPER_ADMIN_EMAIL}) can delete reports, restore from Recovery Bin, or reset data.</p>
           </div>
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
             <span className="font-bold text-slate-900 block mb-1">2. QMS Manager</span>
@@ -473,12 +478,20 @@ export const SettingsView: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setShowWipeConfirm(true)}
-              disabled={!canManageSettings}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+              onClick={() => {
+                setWipeConfirmInput('');
+                setShowWipeConfirm(true);
+              }}
+              disabled={!canDeleteReports}
+              title={
+                canDeleteReports
+                  ? 'Safely archive all reports to Recovery Bin and reset active view to zero'
+                  : `Locked: Only Super Admin (${SUPER_ADMIN_EMAIL}) can reset workspace data`
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              Wipe Database (Reset to 0)
+              Reset to 0 (Move to Bin)
             </button>
             {hasDemoData ? (
               <button
@@ -895,6 +908,9 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
+      {/* 8. Report Protection, Recovery Bin & Backup */}
+      <ReportRecoverySection />
+
       {confirmDeleteUser && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
@@ -938,30 +954,58 @@ export const SettingsView: React.FC = () => {
           className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Confirm Database Wipe"
+          aria-label="Confirm Database Reset"
         >
           <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-rose-200 space-y-4">
-            <h4 className="text-sm font-black text-rose-700">Confirm Full Database Wipe</h4>
+            <h4 className="text-sm font-black text-rose-700">Move All Reports to Recovery Bin &amp; Reset</h4>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Are you sure you want to completely wipe all inspection records and uploaded test data from the application? Everything will be reset to zero.
+              All active inspection reports will be safely archived inside the <strong>Recovery Bin (Section 8)</strong> before resetting the workspace view to zero. You can restore them anytime.
             </p>
+            <div className="space-y-1.5 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <label className="block text-[11px] font-bold text-rose-900">
+                Type{' '}
+                <span className="font-mono px-1.5 py-0.5 rounded bg-white border border-rose-300">
+                  {WIPE_CONFIRM_PHRASE}
+                </span>{' '}
+                to confirm:
+              </label>
+              <input
+                type="text"
+                value={wipeConfirmInput}
+                onChange={(e) => setWipeConfirmInput(e.target.value)}
+                placeholder={`Type ${WIPE_CONFIRM_PHRASE}`}
+                autoFocus
+                className="w-full px-3 py-2 rounded-lg border border-rose-300 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setShowWipeConfirm(false)}
+                disabled={isWiping}
+                onClick={() => {
+                  setShowWipeConfirm(false);
+                  setWipeConfirmInput('');
+                }}
                 className="px-3.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={!matchesConfirmPhrase(wipeConfirmInput, WIPE_CONFIRM_PHRASE) || isWiping}
                 onClick={async () => {
-                  setShowWipeConfirm(false);
-                  await clearAllData();
+                  setIsWiping(true);
+                  try {
+                    await clearAllData();
+                    setShowWipeConfirm(false);
+                    setWipeConfirmInput('');
+                  } finally {
+                    setIsWiping(false);
+                  }
                 }}
-                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
               >
-                Confirm Wipe
+                {isWiping ? 'Archiving...' : 'Archive & Reset to 0'}
               </button>
             </div>
           </div>

@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import {
   InspectionReport,
+  DeletedReportReason,
+  DeletedReportRecord,
   InspectionDefect,
   DefectMasterItem,
   DefectGroup,
@@ -11,6 +13,11 @@ import {
   AppSettings,
   AppUserRecord,
 } from '../types';
+import {
+  buildDeletedReportRecord,
+  canUserDeleteReports,
+  mergeRestoredReports,
+} from '../utils/reportRecovery';
 import { INITIAL_DEFECT_GROUPS, INITIAL_DEFECT_MASTER } from '../data/defectMasterData';
 import { calculateReportOql, calculateAggregatedOql, calculatePassRate, filterReports, getFinancialYear, normalizeFloorName, getReportSource, normalizeReportSourceSelection, buildResetFilterState, getReportOql } from '../utils/oqlCalculator';
 import { findDuplicateReportIds } from '../utils/dashboardAnalytics';
@@ -82,10 +89,18 @@ interface AppContextType {
   // Inspection Reports
   reports: InspectionReport[];
   filteredReports: InspectionReport[];
+  deletedReports: DeletedReportRecord[];
+  isLoadingDeletedReports: boolean;
+  refreshDeletedReports: () => Promise<void>;
   addInspectionReport: (report: Omit<InspectionReport, 'id' | 'createdAt' | 'updatedAt'>) => InspectionReport;
   updateInspectionReport: (id: string, updates: Partial<InspectionReport>) => void;
-  deleteInspectionReport: (id: string) => boolean;
+  deleteInspectionReport: (id: string, reason?: DeletedReportReason) => Promise<boolean>;
+  deleteInspectionReportsBulk: (ids: string[], reason?: DeletedReportReason) => Promise<number>;
   removeDuplicateReports: () => Promise<number>;
+  restoreDeletedReport: (id: string) => Promise<boolean>;
+  restoreAllDeletedReports: () => Promise<number>;
+  permanentlyDeleteArchivedReport: (id: string) => Promise<boolean>;
+  importReportsBackup: (candidateReports: InspectionReport[]) => Promise<{ addedCount: number; skippedExistingCount: number }>;
 
   // Defect Master & Groups
   defectGroups: DefectGroup[];
@@ -159,6 +174,7 @@ interface AppContextType {
   // Permission helpers
   isSuperAdmin: boolean;
   canManageData: boolean;
+  canDeleteReports: boolean;
   canUpload: boolean;
   canManageSettings: boolean;
   canSwitchRole: boolean;
@@ -209,6 +225,7 @@ try {
 
 const STORAGE_KEYS = {
   REPORTS: 'gqa_qms_reports_fresh_zero_v6',
+  DELETED_REPORTS: 'gqa_qms_deleted_reports_bin_v1',
   DEFECT_GROUPS: 'gqa_qms_defect_groups_v4',
   DEFECT_MASTER: 'gqa_qms_defect_master_v4',
   CAPA: 'gqa_qms_capa_fresh_zero_v6',
@@ -1328,12 +1345,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Role-Based Access Control (RBAC):
   // Only Super Admin (quality.engineer.bd@gmail.com) and explicitly Admin-granted emails can upload & manage settings.
+  // Only Super Admin (quality.engineer.bd@gmail.com) can delete reports, wipe workspace, or purge the Recovery Bin.
   // All shared-link visitors remain strictly Viewer (Read-Only).
   const isSuperAdmin = normalizeEmail(currentUserEmail) === SUPER_ADMIN_EMAIL;
   const canManageData = currentUserRole === 'Admin';
+  const canDeleteReports = canUserDeleteReports(currentUserEmail, currentUserRole);
   const canUpload = currentUserRole === 'Admin';
   const canManageSettings = currentUserRole === 'Admin';
   const canSwitchRole = isSuperAdmin;
+
+  // Report Recovery Bin (Soft-deleted reports archive — synced only for Admin/Settings users to save quota)
+  const [deletedReports, setDeletedReports] = useState<DeletedReportRecord[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.DELETED_REPORTS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return Array.isArray(parsed) ? parsed : [];
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [isLoadingDeletedReports, setIsLoadingDeletedReports] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!canManageSettings || !isAuthenticated) return;
+    setIsLoadingDeletedReports(true);
+    const unsub = firestoreService.subscribeDeletedReports(
+      (list) => {
+        setDeletedReports(list);
+        setIsLoadingDeletedReports(false);
+        try {
+          localStorage.setItem(STORAGE_KEYS.DELETED_REPORTS, JSON.stringify(list));
+        } catch {
+          // ignore storage quota errors on very large bins
+        }
+      },
+      () => {
+        setIsLoadingDeletedReports(false);
+      }
+    );
+    return () => unsub();
+  }, [canManageSettings, isAuthenticated]);
+
+  const refreshDeletedReports = useCallback(async () => {
+    if (!canManageSettings) return;
+    setIsLoadingDeletedReports(true);
+    try {
+      const list = await firestoreService.fetchDeletedReportsFromServer();
+      setDeletedReports(list);
+      try {
+        localStorage.setItem(STORAGE_KEYS.DELETED_REPORTS, JSON.stringify(list));
+      } catch {
+        // ignore
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setIsLoadingDeletedReports(false);
+    }
+  }, [canManageSettings]);
 
   const guardedSetActiveTab = useCallback(
     (tab: string) => {
@@ -1386,10 +1458,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearAllData = async () => {
-    if (!canManageSettings) {
-      addNotification('error', 'Permission denied: Only Admin or QMS Manager can wipe workspace data.');
+    if (!canDeleteReports) {
+      addNotification('error', `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can reset workspace data.`);
       return;
     }
+    const actor = { email: currentUserEmail, name: currentUserName };
+    // Archive ALL reports atomically into Recovery Bin BEFORE clearing active reports
+    try {
+      const remoteR = await firestoreService.fetchReports();
+      const sourceMap = new Map<string, InspectionReport>();
+      for (const r of reports) sourceMap.set(r.id, r);
+      for (const r of remoteR) sourceMap.set(r.id, r);
+      const allToArchive = Array.from(sourceMap.values());
+
+      if (allToArchive.length > 0) {
+        const archived = await firestoreService.archiveAndDeleteReportsBatch(allToArchive, actor, 'workspace_wipe');
+        setDeletedReports((prev) => {
+          const seen = new Set(archived.map((a) => a.id));
+          return [...archived, ...prev.filter((p) => !seen.has(p.id))];
+        });
+      }
+
+      const remoteC = await firestoreService.fetchCapas();
+      for (const c of remoteC) {
+        await firestoreService.deleteCapa(c.id);
+      }
+      const remoteM = await firestoreService.fetchMonitoring();
+      for (const m of remoteM) {
+        await firestoreService.deleteMonitoring(m.id);
+      }
+    } catch (err) {
+      console.error('Failed to safely archive reports before workspace reset:', err);
+      addNotification('error', 'Reset aborted: Could not safely archive reports into Recovery Bin. Your reports are untouched.');
+      return;
+    }
+
     setReports([]);
     setCapas([]);
     setMonitoringRecords([]);
@@ -1404,24 +1507,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore
     }
-    // Delete any documents from Firestore
-    try {
-      const remoteR = await firestoreService.fetchReports();
-      for (const r of remoteR) {
-        await firestoreService.deleteReport(r.id);
-      }
-      const remoteC = await firestoreService.fetchCapas();
-      for (const c of remoteC) {
-        await firestoreService.deleteCapa(c.id);
-      }
-      const remoteM = await firestoreService.fetchMonitoring();
-      for (const m of remoteM) {
-        await firestoreService.deleteMonitoring(m.id);
-      }
-    } catch (err) {
-      console.warn('Firestore purge note:', err);
-    }
-    addNotification('info', 'All inspection reports and test data have been wiped. System is completely blank (0 records) and ready for fresh input.');
+    addNotification('warning', 'All reports moved to the Recovery Bin (Settings → Section 8). You can restore them anytime.');
   };
 
   const updateSettings = (newSettings: Partial<AppSettings>) => {
@@ -1562,36 +1648,208 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addNotification('info', `Report record updated successfully.`);
   };
 
-  const deleteInspectionReport = (id: string): boolean => {
-    if (!canManageData) {
-      addNotification('error', 'Permission denied: Only Admin or QMS Manager can delete records.');
+  const deleteInspectionReport = async (
+    id: string,
+    reason: DeletedReportReason = 'manual_single'
+  ): Promise<boolean> => {
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can delete inspection reports.`
+      );
       return false;
     }
-    setReports((prev) => prev.filter((r) => r.id !== id));
-    firestoreService.deleteReport(id).catch((err) => {
-      console.error('Failed to delete report from Firestore:', err);
-      addNotification('warning', 'Deleted locally, but cloud deletion failed.');
-    });
-    addNotification('warning', `Inspection report deleted.`);
-    return true;
+    const target = reports.find((r) => r.id === id);
+    if (!target) {
+      addNotification('warning', 'Report not found.');
+      return false;
+    }
+    const localArchive = buildDeletedReportRecord(
+      target,
+      currentUserEmail,
+      currentUserName,
+      reason
+    );
+    try {
+      await firestoreService.archiveAndDeleteReport(
+        target,
+        { email: currentUserEmail, name: currentUserName },
+        reason
+      );
+      setReports((prev) => prev.filter((r) => r.id !== id));
+      setDeletedReports((prev) => [localArchive, ...prev.filter((d) => d.id !== id)]);
+      addNotification(
+        'warning',
+        `Report ${target.reportNumber} moved to Recovery Bin (Settings → Section 8).`
+      );
+      return true;
+    } catch (err) {
+      console.error('Failed to archive & delete report:', err);
+      addNotification(
+        'error',
+        `Could not move report ${target.reportNumber} to Recovery Bin. Original report kept safely intact.`
+      );
+      return false;
+    }
+  };
+
+  const deleteInspectionReportsBulk = async (
+    ids: string[],
+    reason: DeletedReportReason = 'manual_bulk'
+  ): Promise<number> => {
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can delete inspection reports.`
+      );
+      return 0;
+    }
+    const idSet = new Set(ids);
+    const targets = reports.filter((r) => idSet.has(r.id));
+    if (targets.length === 0) return 0;
+    try {
+      const archived = await firestoreService.archiveAndDeleteReportsBatch(
+        targets,
+        { email: currentUserEmail, name: currentUserName },
+        reason
+      );
+      const removedSet = new Set(archived.map((a) => a.id));
+      setReports((prev) => prev.filter((r) => !removedSet.has(r.id)));
+      setDeletedReports((prev) => [...archived, ...prev.filter((d) => !removedSet.has(d.id))]);
+      addNotification(
+        'warning',
+        `${archived.length} report(s) moved to Recovery Bin (Settings → Section 8).`
+      );
+      return archived.length;
+    } catch (err) {
+      console.error('Failed bulk archive & delete:', err);
+      addNotification(
+        'error',
+        'Bulk delete aborted: Could not safely archive reports. Your reports remain untouched.'
+      );
+      return 0;
+    }
   };
 
   const removeDuplicateReports = async (): Promise<number> => {
-    if (!canManageData) {
-      addNotification('error', 'Permission denied: Only Admin can remove duplicate records.');
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can remove duplicate records.`
+      );
       return 0;
     }
     const dupIds = findDuplicateReportIds(reports);
     if (dupIds.length === 0) return 0;
-    const dupSet = new Set(dupIds);
-    setReports((prev) => prev.filter((r) => !dupSet.has(r.id)));
-    for (const dupId of dupIds) {
-      await firestoreService.deleteReport(dupId).catch((err) => {
-        console.warn('Firestore duplicate cleanup note:', err);
-      });
+    return await deleteInspectionReportsBulk(dupIds, 'duplicate_cleanup');
+  };
+
+  const restoreDeletedReport = async (id: string): Promise<boolean> => {
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can restore deleted reports.`
+      );
+      return false;
     }
-    addNotification('info', `Removed ${dupIds.length} duplicate inspection report(s).`);
-    return dupIds.length;
+    const target = deletedReports.find((d) => d.id === id);
+    if (!target) return false;
+    try {
+      const restored = await firestoreService.restoreDeletedReport(target, currentUserEmail);
+      setDeletedReports((prev) => prev.filter((d) => d.id !== id));
+      setReports((prev) => {
+        if (prev.some((r) => r.id === restored.id)) return prev;
+        return [restored, ...prev].sort((a, b) =>
+          (b.createdAt || b.inspectionDate || '').localeCompare(a.createdAt || a.inspectionDate || '')
+        );
+      });
+      addNotification('success', `Report ${target.reportNumber} restored successfully.`);
+      return true;
+    } catch (err) {
+      console.error('Failed to restore report:', err);
+      addNotification('error', `Failed to restore report ${target.reportNumber}.`);
+      return false;
+    }
+  };
+
+  const restoreAllDeletedReports = async (): Promise<number> => {
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can restore deleted reports.`
+      );
+      return 0;
+    }
+    if (deletedReports.length === 0) return 0;
+    try {
+      const restoredList = await firestoreService.restoreDeletedReportsBatch(
+        deletedReports,
+        currentUserEmail
+      );
+      const restoredIds = new Set(restoredList.map((r) => r.id));
+      setDeletedReports([]);
+      setReports((prev) => {
+        const existingIds = new Set(prev.map((r) => r.id));
+        const additions = restoredList.filter((r) => !existingIds.has(r.id));
+        return [...additions, ...prev].sort((a, b) =>
+          (b.createdAt || b.inspectionDate || '').localeCompare(a.createdAt || a.inspectionDate || '')
+        );
+      });
+      addNotification('success', `Restored ${restoredIds.size} report(s) from the Recovery Bin.`);
+      return restoredIds.size;
+    } catch (err) {
+      console.error('Failed to restore all deleted reports:', err);
+      addNotification('error', 'Failed to restore all deleted reports. Please retry.');
+      return 0;
+    }
+  };
+
+  const permanentlyDeleteArchivedReport = async (id: string): Promise<boolean> => {
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can permanently purge reports.`
+      );
+      return false;
+    }
+    const target = deletedReports.find((d) => d.id === id);
+    try {
+      await firestoreService.permanentlyDeleteArchivedReport(id);
+      setDeletedReports((prev) => prev.filter((d) => d.id !== id));
+      addNotification(
+        'info',
+        `Archived report ${target?.reportNumber || id} permanently purged from Recovery Bin.`
+      );
+      return true;
+    } catch (err) {
+      console.error('Failed to purge archived report:', err);
+      addNotification('error', 'Failed to permanently purge archived report.');
+      return false;
+    }
+  };
+
+  const importReportsBackup = async (
+    candidateReports: InspectionReport[]
+  ): Promise<{ addedCount: number; skippedExistingCount: number }> => {
+    if (!canDeleteReports) {
+      addNotification(
+        'error',
+        `Permission denied: Only Super Admin (${SUPER_ADMIN_EMAIL}) can restore backups.`
+      );
+      return { addedCount: 0, skippedExistingCount: 0 };
+    }
+    const { merged, added, alreadyExistingCount } = mergeRestoredReports(reports, candidateReports);
+    if (added.length === 0) {
+      addNotification('info', `No missing reports found (${alreadyExistingCount} already exist).`);
+      return { addedCount: 0, skippedExistingCount: alreadyExistingCount };
+    }
+    await firestoreService.saveReportsBatch(added);
+    setReports(merged);
+    addNotification(
+      'success',
+      `Restored ${added.length} missing report(s) from backup (${alreadyExistingCount} existing reports untouched).`
+    );
+    return { addedCount: added.length, skippedExistingCount: alreadyExistingCount };
   };
 
   // Defect Group CRUD
@@ -1750,10 +2008,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       resetFilters,
       reports,
       filteredReports,
+      deletedReports,
+      isLoadingDeletedReports,
+      refreshDeletedReports,
       addInspectionReport,
       updateInspectionReport,
       deleteInspectionReport,
+      deleteInspectionReportsBulk,
       removeDuplicateReports,
+      restoreDeletedReport,
+      restoreAllDeletedReports,
+      permanentlyDeleteArchivedReport,
+      importReportsBackup,
       defectGroups,
       defectMaster,
       addDefectGroup,
@@ -1781,6 +2047,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setPendingCapaDefect,
       isSuperAdmin,
       canManageData,
+      canDeleteReports,
       canUpload,
       canManageSettings,
       canSwitchRole,
@@ -1809,6 +2076,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       filters,
       reports,
       filteredReports,
+      deletedReports,
+      isLoadingDeletedReports,
+      refreshDeletedReports,
       defectGroups,
       defectMaster,
       capas,
@@ -1823,6 +2093,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       refreshAppUsers,
       updateRegisteredAppUserRole,
       removeAppUser,
+      canDeleteReports,
     ]
   );
 

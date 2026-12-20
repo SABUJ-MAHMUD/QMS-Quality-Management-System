@@ -25,13 +25,14 @@ import {
 } from '../../utils/pdfParser';
 import { InspectionReport } from '../../types';
 import { getReportOql, getReportSource } from '../../utils/oqlCalculator';
+import { DELETE_CONFIRM_PHRASE, matchesConfirmPhrase } from '../../utils/reportRecovery';
 import { ValidationModal } from './ValidationModal';
 
 export const UploadView: React.FC = () => {
   const {
     reports,
     deleteInspectionReport,
-    canManageData,
+    canDeleteReports,
     defectMaster,
     defectGroups,
     addNotification,
@@ -51,6 +52,9 @@ export const UploadView: React.FC = () => {
   const [processingStatusText, setProcessingStatusText] = useState('');
   const [currentDraft, setCurrentDraft] = useState<ExtractedInspectionDraft | null>(null);
   const [archiveSearch, setArchiveSearch] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<InspectionReport | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
 
   // Dynamic 12-month options centered around selectedTargetMonth year + any months in existing reports
   const targetMonthOptions = useMemo(() => {
@@ -453,11 +457,14 @@ export const UploadView: React.FC = () => {
                           <FileCheck2 className="w-3.5 h-3.5 text-sky-600 shrink-0" />
                           Extract &amp; Validate Template
                         </button>
-                        {canManageData && (
+                        {canDeleteReports && (
                           <button
                             type="button"
-                            onClick={() => deleteInspectionReport(r.id)}
-                            title="Delete report"
+                            onClick={() => {
+                              setDeleteConfirmInput('');
+                              setDeleteTarget(r);
+                            }}
+                            title="Move report to Recovery Bin (Super Admin Only)"
                             aria-label={`Delete report ${r.orderNumber}`}
                             className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 cursor-pointer transition-colors"
                           >
@@ -554,6 +561,81 @@ export const UploadView: React.FC = () => {
             }
           }}
         />
+      )}
+      {/* Protected Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Move Report to Recovery Bin"
+        >
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="w-12 h-12 rounded-full bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 flex items-center justify-center text-rose-600 dark:text-rose-400 mx-auto">
+              <Trash2 className="w-6 h-6" />
+            </div>
+            <div className="text-center space-y-1.5">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Move Report to Recovery Bin?
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Report{' '}
+                <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                  {deleteTarget.reportNumber}
+                </span>{' '}
+                ({deleteTarget.orderNumber}) will be safely archived inside{' '}
+                <strong className="text-emerald-700 dark:text-emerald-400">Settings &rarr; Report Recovery Bin</strong>.
+              </p>
+            </div>
+            <div className="space-y-1.5 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+              <label className="block text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                Type{' '}
+                <span className="font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">
+                  {DELETE_CONFIRM_PHRASE}
+                </span>{' '}
+                to confirm:
+              </label>
+              <input
+                type="text"
+                value={deleteConfirmInput}
+                onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                placeholder={`Type ${DELETE_CONFIRM_PHRASE}`}
+                autoFocus
+                className="w-full px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteConfirmInput('');
+                }}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!matchesConfirmPhrase(deleteConfirmInput, DELETE_CONFIRM_PHRASE) || isDeleting}
+                onClick={async () => {
+                  setIsDeleting(true);
+                  try {
+                    await deleteInspectionReport(deleteTarget.id, 'manual_single');
+                    setDeleteTarget(null);
+                    setDeleteConfirmInput('');
+                  } finally {
+                    setIsDeleting(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs cursor-pointer"
+              >
+                {isDeleting ? 'Archiving...' : 'Move to Recovery Bin'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

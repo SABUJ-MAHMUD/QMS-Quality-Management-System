@@ -18,9 +18,15 @@ import {
   ChevronsRight,
   ChevronsLeft,
   Copy,
+  ShieldCheck,
 } from 'lucide-react';
 import { findDuplicateReportIds } from '../../utils/dashboardAnalytics';
 import { getReportOql, getReportOqlDefects, getReportSource, normalizeFloorName } from '../../utils/oqlCalculator';
+import {
+  DELETE_CONFIRM_PHRASE,
+  WIPE_CONFIRM_PHRASE,
+  matchesConfirmPhrase,
+} from '../../utils/reportRecovery';
 import {
   DatabaseColumnFilterState,
   DEFAULT_DATABASE_FILTERS,
@@ -57,10 +63,12 @@ export const DatabaseView: React.FC = () => {
     reports,
     filteredReports,
     deleteInspectionReport,
+    deleteInspectionReportsBulk,
     updateInspectionReport,
     removeDuplicateReports,
     clearAllData,
     canManageData,
+    canDeleteReports,
     canUpload,
     settings,
     setActiveTab,
@@ -77,17 +85,30 @@ export const DatabaseView: React.FC = () => {
   const [activePopover, setActivePopover] = useState<PopoverAnchor | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [deleteTarget, setDeleteTarget] = useState<InspectionReport | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState<string>('');
+  const [showBulkDeleteModal, setShowBulkDeleteModal] = useState<boolean>(false);
+  const [bulkDeleteConfirmInput, setBulkDeleteConfirmInput] = useState<string>('');
   const [showWipeConfirm, setShowWipeConfirm] = useState<boolean>(false);
+  const [wipeConfirmInput, setWipeConfirmInput] = useState<string>('');
   const [showDuplicatesModal, setShowDuplicatesModal] = useState<boolean>(false);
+  const [dupDeleteConfirmInput, setDupDeleteConfirmInput] = useState<string>('');
+  const [isDeletingAction, setIsDeletingAction] = useState<boolean>(false);
   const [isReportNoExpanded, setIsReportNoExpanded] = useState<boolean>(false);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
 
   const handleWipeAll = async () => {
-    await clearAllData();
-    setSelectedIds([]);
-    setShowWipeConfirm(false);
+    if (!matchesConfirmPhrase(wipeConfirmInput, WIPE_CONFIRM_PHRASE) || isDeletingAction) return;
+    setIsDeletingAction(true);
+    try {
+      await clearAllData();
+      setSelectedIds([]);
+      setShowWipeConfirm(false);
+      setWipeConfirmInput('');
+    } finally {
+      setIsDeletingAction(false);
+    }
   };
 
   // Duplicate IDs across the repository (exact accidental duplicates)
@@ -301,9 +322,29 @@ export const DatabaseView: React.FC = () => {
   };
 
   const handleDeleteSelected = () => {
-    if (selectedIds.length === 0 || !canManageData) return;
-    selectedIds.forEach((id) => deleteInspectionReport(id));
-    setSelectedIds([]);
+    if (selectedIds.length === 0 || !canDeleteReports) return;
+    setBulkDeleteConfirmInput('');
+    setShowBulkDeleteModal(true);
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (
+      selectedIds.length === 0 ||
+      !canDeleteReports ||
+      !matchesConfirmPhrase(bulkDeleteConfirmInput, DELETE_CONFIRM_PHRASE) ||
+      isDeletingAction
+    ) {
+      return;
+    }
+    setIsDeletingAction(true);
+    try {
+      await deleteInspectionReportsBulk(selectedIds, 'manual_bulk');
+      setSelectedIds([]);
+      setShowBulkDeleteModal(false);
+      setBulkDeleteConfirmInput('');
+    } finally {
+      setIsDeletingAction(false);
+    }
   };
 
   const handleSort = (field: keyof InspectionReport, explicitAsc?: boolean) => {
@@ -349,8 +390,8 @@ export const DatabaseView: React.FC = () => {
   };
 
   // Exact Freeze-Pane horizontal sticky offsets (Checkbox + Date/Uploaded + Report No)
-  const dateStickyLeft = canManageData ? 'left-[40px]' : 'left-0';
-  const reportStickyLeft = canManageData ? 'left-[172px]' : 'left-[132px]';
+  const dateStickyLeft = canDeleteReports ? 'left-[40px]' : 'left-0';
+  const reportStickyLeft = canDeleteReports ? 'left-[172px]' : 'left-[132px]';
   const reportColWidthClass = isReportNoExpanded
     ? 'w-[440px] min-w-[440px] max-w-[440px]'
     : 'w-[225px] min-w-[225px] max-w-[225px]';
@@ -622,7 +663,7 @@ export const DatabaseView: React.FC = () => {
             </button>
           </div>
 
-          {selectedIds.length > 0 && canManageData && (
+          {selectedIds.length > 0 && canDeleteReports && (
             <button
               type="button"
               onClick={handleDeleteSelected}
@@ -633,29 +674,45 @@ export const DatabaseView: React.FC = () => {
             </button>
           )}
 
-          {duplicateIds.length > 0 && canManageData && (
+          {duplicateIds.length > 0 && canDeleteReports && (
             <button
               type="button"
               data-testid="db-clean-duplicates-btn"
-              onClick={() => setShowDuplicatesModal(true)}
+              onClick={() => {
+                setDupDeleteConfirmInput('');
+                setShowDuplicatesModal(true);
+              }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/70 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 text-xs font-bold shadow-2xs transition-colors cursor-pointer"
-              title="Inspect duplicate inspection reports or remove accidental duplicate copies"
+              title="Inspect duplicate inspection reports or safely move accidental duplicate copies to Recovery Bin"
             >
               <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               Clean {duplicateIds.length} Duplicates
             </button>
           )}
 
-          {filteredReports.length > 0 && canManageData && (
+          {filteredReports.length > 0 && canDeleteReports && (
             <button
               type="button"
-              onClick={() => setShowWipeConfirm(true)}
+              onClick={() => {
+                setWipeConfirmInput('');
+                setShowWipeConfirm(true);
+              }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 dark:hover:bg-rose-900/70 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-              title="Delete all inspection data and start fresh from zero"
+              title="Move all inspection reports into Recovery Bin (Settings) and reset dashboard to zero"
             >
               <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
               Reset to Zero
             </button>
+          )}
+
+          {!canDeleteReports && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+              title="Report deletion is locked to Super Admin only to protect uploaded data."
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Protected
+            </span>
           )}
 
           <button
@@ -745,7 +802,7 @@ export const DatabaseView: React.FC = () => {
               <table className="w-full text-xs text-left border-separate border-spacing-0">
                 <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold select-none">
                   <tr>
-                    {canManageData && (
+                    {canDeleteReports && (
                       <th className="sticky top-0 left-0 z-40 w-[40px] min-w-[40px] max-w-[40px] bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 py-2.5 px-2.5 text-center">
                         <input
                           type="checkbox"
@@ -1053,7 +1110,7 @@ export const DatabaseView: React.FC = () => {
                 <tbody>
                   {displayReports.length === 0 ? (
                     <tr>
-                      <td colSpan={canManageData ? 17 : 16} className="py-12 text-center border-b border-slate-100 dark:border-slate-800">
+                      <td colSpan={canDeleteReports ? 17 : 16} className="py-12 text-center border-b border-slate-100 dark:border-slate-800">
                         <div className="max-w-md mx-auto space-y-3">
                           <div className="w-12 h-12 rounded-2xl bg-sky-50 dark:bg-sky-950/70 text-sky-600 dark:text-sky-400 border border-sky-200 dark:border-sky-800 flex items-center justify-center mx-auto shadow-2xs">
                             <FileText className="w-6 h-6" />
@@ -1114,7 +1171,7 @@ export const DatabaseView: React.FC = () => {
                               : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/70'
                           }`}
                         >
-                          {canManageData && (
+                          {canDeleteReports && (
                             <td
                               className={`sticky left-0 z-20 w-[40px] min-w-[40px] max-w-[40px] ${rowStickyBg} border-b border-slate-100 dark:border-slate-800 py-2.5 px-2.5 text-center transition-colors`}
                             >
@@ -1417,12 +1474,16 @@ export const DatabaseView: React.FC = () => {
                                 </button>
                               )}
 
-                              {canManageData && (
+                              {canDeleteReports && (
                                 <button
                                   type="button"
-                                  onClick={() => setDeleteTarget(r)}
+                                  onClick={() => {
+                                    setDeleteConfirmInput('');
+                                    setDeleteTarget(r);
+                                  }}
                                   className="p-1 rounded text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition-colors cursor-pointer"
-                                  title="Delete Report"
+                                  title="Move Report to Recovery Bin (Super Admin Only)"
+                                  aria-label={`Delete report ${r.reportNumber}`}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -2242,45 +2303,142 @@ export const DatabaseView: React.FC = () => {
         </div>
       )}
 
-      {/* Delete Single Report In-UI Confirmation Modal */}
+      {/* Delete Single Report In-UI Confirmation Modal (Requires typing DELETE; recoverable in Settings) */}
       {deleteTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Confirm Move Report to Recovery Bin">
           <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="w-12 h-12 rounded-full bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 flex items-center justify-center text-rose-600 dark:text-rose-400 mx-auto">
               <Trash2 className="w-6 h-6" />
             </div>
 
-            <div className="text-center space-y-1">
+            <div className="text-center space-y-1.5">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                Delete Inspection Report?
+                Move Report to Recovery Bin?
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Are you sure you want to permanently remove report{' '}
+                Report{' '}
                 <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
                   {deleteTarget.reportNumber}
                 </span>{' '}
-                ({deleteTarget.orderNumber})? This will update all OQL stats and remove it from Firestore.
+                ({deleteTarget.orderNumber} &bull; Style {deleteTarget.styleNumber}) will be archived safely to the{' '}
+                <strong className="text-emerald-700 dark:text-emerald-400">Recovery Bin in Settings</strong> so you can restore it anytime.
               </p>
+            </div>
+
+            <div className="space-y-1.5 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+              <label className="block text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                To prevent accidental deletion, type <span className="font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">{DELETE_CONFIRM_PHRASE}</span> to confirm:
+              </label>
+              <input
+                type="text"
+                value={deleteConfirmInput}
+                onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                placeholder={`Type ${DELETE_CONFIRM_PHRASE}`}
+                autoFocus
+                className="w-full px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setDeleteTarget(null)}
+                disabled={isDeletingAction}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteConfirmInput('');
+                }}
                 className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={!matchesConfirmPhrase(deleteConfirmInput, DELETE_CONFIRM_PHRASE) || isDeletingAction}
                 onClick={async () => {
                   const targetId = deleteTarget.id;
-                  setDeleteTarget(null);
-                  await deleteInspectionReport(targetId);
+                  setIsDeletingAction(true);
+                  try {
+                    await deleteInspectionReport(targetId, 'manual_single');
+                    setDeleteTarget(null);
+                    setDeleteConfirmInput('');
+                  } finally {
+                    setIsDeletingAction(false);
+                  }
                 }}
-                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs cursor-pointer"
               >
-                Yes, Delete Report
+                {isDeletingAction ? 'Archiving...' : 'Move to Recovery Bin'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Selected Confirmation Modal */}
+      {showBulkDeleteModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Confirm Bulk Move to Recovery Bin">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="w-12 h-12 rounded-full bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 flex items-center justify-center text-rose-600 dark:text-rose-400 mx-auto">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-1.5">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Move {selectedIds.length} Selected Report(s) to Recovery Bin?
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                All {selectedIds.length} selected report(s) will be archived safely inside{' '}
+                <strong className="text-emerald-700 dark:text-emerald-400">Settings &rarr; Report Recovery Bin</strong> so nothing is permanently lost.
+              </p>
+            </div>
+
+            <div className="max-h-28 overflow-y-auto bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-2 text-[11px] font-mono text-slate-700 dark:text-slate-300 space-y-0.5">
+              {reports
+                .filter((r) => selectedIds.includes(r.id))
+                .slice(0, 8)
+                .map((r) => (
+                  <div key={r.id} className="truncate">
+                    &bull; {r.reportNumber} ({r.inspectionDate})
+                  </div>
+                ))}
+              {selectedIds.length > 8 && (
+                <div className="text-slate-400">...and {selectedIds.length - 8} more report(s)</div>
+              )}
+            </div>
+
+            <div className="space-y-1.5 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+              <label className="block text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                Type <span className="font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">{DELETE_CONFIRM_PHRASE}</span> to confirm:
+              </label>
+              <input
+                type="text"
+                value={bulkDeleteConfirmInput}
+                onChange={(e) => setBulkDeleteConfirmInput(e.target.value)}
+                placeholder={`Type ${DELETE_CONFIRM_PHRASE}`}
+                autoFocus
+                className="w-full px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isDeletingAction}
+                onClick={() => {
+                  setShowBulkDeleteModal(false);
+                  setBulkDeleteConfirmInput('');
+                }}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!matchesConfirmPhrase(bulkDeleteConfirmInput, DELETE_CONFIRM_PHRASE) || isDeletingAction}
+                onClick={handleConfirmBulkDelete}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs cursor-pointer"
+              >
+                {isDeletingAction ? 'Archiving...' : `Move ${selectedIds.length} to Recovery Bin`}
               </button>
             </div>
           </div>
@@ -2289,35 +2447,55 @@ export const DatabaseView: React.FC = () => {
 
       {/* Reset to Zero In-UI Confirmation Modal */}
       {showWipeConfirm && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Confirm Workspace Reset">
           <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="w-12 h-12 rounded-full bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 flex items-center justify-center text-rose-600 dark:text-rose-400 mx-auto">
               <AlertTriangle className="w-6 h-6" />
             </div>
 
-            <div className="text-center space-y-1">
+            <div className="text-center space-y-1.5">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                Reset App to Zero (Clean Slate)?
+                Move All Reports to Recovery Bin &amp; Reset?
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                This will wipe all {filteredReports.length} inspection reports, defect records, and audit logs so you can start completely fresh from 0. This cannot be undone.
+                This will safely archive all <strong>{reports.length}</strong> inspection reports into the{' '}
+                <strong className="text-emerald-700 dark:text-emerald-400">Recovery Bin in Settings</strong> before clearing the active dashboard to zero.
               </p>
+            </div>
+
+            <div className="space-y-1.5 bg-rose-50/70 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl p-3">
+              <label className="block text-[11px] font-bold text-rose-900 dark:text-rose-300">
+                Type <span className="font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700">{WIPE_CONFIRM_PHRASE}</span> to confirm:
+              </label>
+              <input
+                type="text"
+                value={wipeConfirmInput}
+                onChange={(e) => setWipeConfirmInput(e.target.value)}
+                placeholder={`Type ${WIPE_CONFIRM_PHRASE}`}
+                autoFocus
+                className="w-full px-3 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setShowWipeConfirm(false)}
+                disabled={isDeletingAction}
+                onClick={() => {
+                  setShowWipeConfirm(false);
+                  setWipeConfirmInput('');
+                }}
                 className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={!matchesConfirmPhrase(wipeConfirmInput, WIPE_CONFIRM_PHRASE) || isDeletingAction}
                 onClick={handleWipeAll}
-                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs cursor-pointer"
               >
-                Yes, Reset All to Zero
+                {isDeletingAction ? 'Archiving All...' : 'Archive & Reset to Zero'}
               </button>
             </div>
           </div>
@@ -2325,7 +2503,7 @@ export const DatabaseView: React.FC = () => {
       )}
       {/* Duplicate Inspection & Cleanup Modal */}
       {showDuplicatesModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Duplicate Inspection Reports">
           <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl max-w-lg w-full p-6 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2">
@@ -2337,20 +2515,23 @@ export const DatabaseView: React.FC = () => {
                     Duplicate Inspection Reports ({duplicateIds.length})
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Inspect duplicate copies in the table or safely remove exact duplicates.
+                    Exact duplicates moved here are archived safely inside the Recovery Bin in Settings.
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowDuplicatesModal(false)}
+                onClick={() => {
+                  setShowDuplicatesModal(false);
+                  setDupDeleteConfirmInput('');
+                }}
                 className="text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="max-h-56 overflow-y-auto space-y-1.5 border border-slate-200 dark:border-slate-800 rounded-xl p-2 bg-slate-50 dark:bg-slate-950/60 text-xs">
+            <div className="max-h-48 overflow-y-auto space-y-1.5 border border-slate-200 dark:border-slate-800 rounded-xl p-2 bg-slate-50 dark:bg-slate-950/60 text-xs">
               {duplicateReportsList.map((dup) => (
                 <div
                   key={dup.id}
@@ -2371,12 +2552,26 @@ export const DatabaseView: React.FC = () => {
               ))}
             </div>
 
+            <div className="space-y-1.5 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+              <label className="block text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                Type <span className="font-mono px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">{DELETE_CONFIRM_PHRASE}</span> before moving duplicate copies to the Recovery Bin:
+              </label>
+              <input
+                type="text"
+                value={dupDeleteConfirmInput}
+                onChange={(e) => setDupDeleteConfirmInput(e.target.value)}
+                placeholder={`Type ${DELETE_CONFIRM_PHRASE}`}
+                className="w-full px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
             <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => {
                   setColumnFilters((prev) => ({ ...prev, duplicatesOnly: true }));
                   setShowDuplicatesModal(false);
+                  setDupDeleteConfirmInput('');
                 }}
                 className="px-3 py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 text-xs font-bold hover:bg-sky-100 cursor-pointer"
               >
@@ -2384,20 +2579,31 @@ export const DatabaseView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setShowDuplicatesModal(false)}
+                disabled={isDeletingAction}
+                onClick={() => {
+                  setShowDuplicatesModal(false);
+                  setDupDeleteConfirmInput('');
+                }}
                 className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={!matchesConfirmPhrase(dupDeleteConfirmInput, DELETE_CONFIRM_PHRASE) || isDeletingAction}
                 onClick={async () => {
-                  setShowDuplicatesModal(false);
-                  await removeDuplicateReports();
+                  setIsDeletingAction(true);
+                  try {
+                    await removeDuplicateReports();
+                    setShowDuplicatesModal(false);
+                    setDupDeleteConfirmInput('');
+                  } finally {
+                    setIsDeletingAction(false);
+                  }
                 }}
-                className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold shadow-xs cursor-pointer"
               >
-                Delete {duplicateIds.length} Duplicate Copies
+                {isDeletingAction ? 'Archiving...' : `Move ${duplicateIds.length} Duplicates to Bin`}
               </button>
             </div>
           </div>

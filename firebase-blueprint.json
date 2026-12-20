@@ -134,12 +134,38 @@
         "updatedAt": { "type": "string", "description": "ISO timestamp of last profile or role update", "maxLength": 64 }
       },
       "required": ["id", "name", "email", "role", "requiresPasswordSetup", "passwordSetExplicitly", "createdAt", "lastLoginAt"]
+    },
+    "DeletedReport": {
+      "title": "DeletedReport",
+      "description": "Archived copy of a deleted inspection report retained for accidental-delete recovery in Settings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Original inspection report ID", "maxLength": 128 },
+        "originalReportId": { "type": "string", "description": "Original inspection report document ID", "maxLength": 128 },
+        "reportNumber": { "type": "string", "description": "Report number or NOF serial", "maxLength": 180 },
+        "orderNumber": { "type": "string", "description": "Order or PO number", "maxLength": 240 },
+        "styleNumber": { "type": "string", "description": "Garment style code", "maxLength": 120 },
+        "buyer": { "type": "string", "description": "Buyer name", "maxLength": 120 },
+        "reportSource": { "type": "string", "enum": ["BSQC", "AQC"], "description": "BSQC or AQC report classification", "maxLength": 16 },
+        "inspectionDate": { "type": "string", "description": "Inspection date (YYYY-MM-DD)", "maxLength": 32 },
+        "oql": { "type": "number", "description": "Observed Quality Level percentage" },
+        "deletedAt": { "type": "string", "description": "ISO timestamp when report was moved to Recovery Bin", "maxLength": 64 },
+        "deletedBy": { "type": "string", "description": "Email of the Super Admin who deleted the report", "maxLength": 160 },
+        "deletedByName": { "type": "string", "description": "Display name of the actor who deleted the report", "maxLength": 120 },
+        "deletedReason": { "type": "string", "enum": ["manual_single", "manual_bulk", "duplicate_cleanup", "workspace_wipe"], "description": "Reason the report was moved to the Recovery Bin", "maxLength": 48 },
+        "report": { "type": "object", "description": "Full InspectionReport payload snapshot for lossless restoration" }
+      },
+      "required": ["id", "originalReportId", "reportNumber", "deletedAt", "deletedBy", "deletedReason", "report"]
     }
   },
   "firestore": {
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/InspectionReport" },
       "description": "Inspection reports for garments and BESTSELLER AQL audits"
+    },
+    "/deleted_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/DeletedReport" },
+      "description": "Soft-deleted inspection report Recovery Bin enforcing atomic trash-before-delete protection"
     },
     "/defect_groups/{groupId}": {
       "schema": { "$ref": "#/entities/DefectGroup" },

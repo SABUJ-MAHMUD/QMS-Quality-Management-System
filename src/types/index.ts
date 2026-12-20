@@ -95,6 +95,29 @@ export interface InspectionReport {
   }[];
 }
 
+export type DeletedReportReason =
+  | 'manual_single'
+  | 'manual_bulk'
+  | 'duplicate_cleanup'
+  | 'workspace_wipe';
+
+export interface DeletedReportRecord {
+  id: string;
+  originalReportId: string;
+  reportNumber: string;
+  orderNumber: string;
+  styleNumber: string;
+  buyer: string;
+  reportSource: ReportSource;
+  inspectionDate: string;
+  oql: number;
+  deletedAt: string;
+  deletedBy: string;
+  deletedByName?: string;
+  deletedReason: DeletedReportReason;
+  report: InspectionReport;
+}
+
 export interface FiveWhyAnalysis {
   why1: string;
   why2: string;
